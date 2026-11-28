@@ -1,0 +1,17 @@
+HAPPY KEY BOT V8 CHANGES
+
+1. Ludo Spin is limited to one spin per user every 24 hours.
+2. A second spin attempt is denied with an HH:MM:SS countdown until the next spin.
+3. Ludo result/reward is displayed after the dice animation has finished.
+4. Ludo rewards are credited to the user's balance and recorded in wallet history.
+5. Fixed the payment-method Back loop: payment page Back returns to payment methods; payment-method Back returns to the product plan page.
+6. Binance top-up flow keeps an Add Payment Screenshot button on the payment page and submits the screenshot for manual admin approval.
+7. Existing Binance order screenshot/manual approval flow is preserved.
+
+V9 ADMIN CONTENT UPGRADE
+
+8. Added a dedicated New Feature Content panel for Add Fund, Binance, Ludo Spin and support-ticket pages/buttons.
+9. Main /admin panel now exposes Bot Content & Keyboard and New Feature Content directly.
+10. Admin can paste a Telegram custom emoji into the Custom Emoji field; its custom emoji ID is detected automatically. Numeric IDs remain supported.
+11. Added Binance Payment Settings in the admin panel for Binance ID and INR/USDT rate.
+12. Binance order payments and Add Fund -> Binance now use the admin-configured Binance ID/rate instead of hard-coded values.

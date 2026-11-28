@@ -1,0 +1,12 @@
+HAPPY KEYS BOT - ARCHIVE AND PRODUCT LAYOUT UPDATE
+
+- Product buttons now render one product per row.
+- Long product names receive a wider label allowance.
+- Product deletion is now a soft archive: active=false, deleted=true, deleted_at/by/reason.
+- Archived products are available under Admin > Content Center > Deleted Products.
+- Admins can restore archived products from the UI or with /restoreproduct PRODUCT_ID.
+- /archive_photo_products previews exact normalized matches from the 35 names transcribed from the screenshots.
+- The admin must explicitly confirm the archive operation.
+- Product plans, orders, payments, and provider mappings are not deleted.
+- Customer-facing shop queries continue to show only active products.
+- No live database was accessed or modified while preparing this update.

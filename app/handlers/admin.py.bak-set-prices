@@ -1,0 +1,2357 @@
+from app.admin_power import dashboard_snapshot, top_products
+from aiogram import Router, F
+from aiogram.filters import Command
+from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.fsm.context import FSMContext
+from bson import ObjectId
+from datetime import datetime, timezone, timedelta
+from html import escape
+from app.config import ADMIN_IDS, SUPPORT_USERNAME, STORE_NAME, STORE_DESCRIPTION, CURRENCY, UPI_ID, DEFAULT_LOG_CHANNEL_LINK
+from app.db import products, plans, orders, payments, users, admin_logs, settings, now, coupons, reseller_payments, wallet_transactions, support_tickets
+from app.states import AddProduct, AddPlan, EditProduct, Broadcast, AddCategory, CategoryEdit, StoreSettings, AddCoupon, QRSetup, AdminApiSetup, UIEdit, AdminManage, TicketAdminReply, ApiProductCategory, LudoReward, BinanceSettings
+from app.keyboards import review, admin_home
+from app.referrals import release_credit, reward_referrer
+from app.fulfillment import fulfill_order
+from app.integrations.website_api import WebsiteAPI
+from app.integrations.aditya_api import AdityaResellerAPI, configured as aditya_configured
+from app.integrations.panelstore_api import PanelStoreAPI, configured as panelstore_configured
+from app.logging_utils import log_event
+from app.ui import (
+    button, button_text, button_custom_emoji, page, set_button, set_page,
+    reset_button, reset_page, is_admin as ui_is_admin, all_admin_ids,
+    dynamic_admin_ids, add_admin, remove_admin,
+)
+
+router=Router()
+
+
+# Keep /admin available even when the admin account is currently inside another FSM state.
+# This handler is registered before all state-specific message handlers so commands such as
+# /admin cannot be consumed by a payment/product input state.
+@router.message(Command("admin"))
+async def dashboard(m:Message, state:FSMContext):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+    await state.clear()
+    paid=list(orders.find({"status":"completed"}))
+    revenue=sum(float(x.get("final_amount",x.get("amount",0))) for x in paid)
+    today=datetime.now(timezone.utc).date()
+    today_paid=[x for x in paid if hasattr(x.get("paid_at"),"date") and x["paid_at"].date()==today]
+    today_rev=sum(float(x.get("amount",0)) for x in today_paid)
+    await m.answer(
+      f"🛠️ <b>{STORE_NAME} ADMIN PANEL</b>\n\n"
+      f"👥 Users: <b>{users.count_documents({})}</b>\n"
+      f"📦 Active products: <b>{products.count_documents({'active':True})}</b>\n"
+      f"📂 Categories: <b>{len([x for x in products.distinct('category',{'active':True}) if x])}</b>\n"
+      f"🧾 Orders: <b>{orders.count_documents({})}</b>\n"
+      f"⏳ Pending payments: <b>{payments.count_documents({'status':'pending_review'}) + reseller_payments.count_documents({'status':'pending_review'})}</b>\n"
+      f"💰 Total revenue: <b>₹{revenue:.2f}</b>\n"
+      f"📈 Today: <b>₹{today_rev:.2f}</b>\n"
+      f"📈 API services: <b>{products.count_documents({'api_service_id':{'$exists':True,'$ne':''}})}</b>\n\n"
+      "<b>Products</b>\n/addproduct\n/products\n/editproduct ID\n/deleteproduct ID\n"
+      "/addcategory\n/categories\n/deletecategory NAME\n/setproductcategory PRODUCT_ID\n\n"
+      "<b>PanelStore</b>\n/panelstore\n/setpanelstorekey\n/panelstorebalance\n/syncpanelstore\n\n"
+      "<b>Orders & payments</b>\n/orders\n/order ID\n/payments\n\n"
+      "<b>Users</b>\n/users\n/user TELEGRAM_ID\n/blockuser ID\n/unblockuser ID\n\n"
+      "<b>Store</b>\n/settings\n/setstore FIELD VALUE\n/broadcast",
+      parse_mode="HTML", reply_markup=admin_home())
+
+    await m.answer(f"⚙️ <b>Store Settings</b>\n\nStore: {get_setting('store_name',STORE_NAME)}\n"
+                    f"Description: {get_setting('store_description',STORE_DESCRIPTION)}\n"
+                    f"UPI: {get_setting('upi_id',UPI_ID)}\nCurrency: {CURRENCY}\nSupport: {SUPPORT_USERNAME}\n\n"
+                    "Change with: /setstore store_name VALUE\n/setstore store_description VALUE\n/setstore upi_id VALUE",parse_mode="HTML")
+
+def is_admin(uid): return ui_is_admin(uid, ADMIN_IDS)
+async def deny(m): await m.answer("⛔ Admin only.")
+
+def get_setting(key, default):
+    x=settings.find_one({"key":key})
+    return x["value"] if x else default
+
+def set_setting(key,value):
+    settings.update_one({"key":key},{"$set":{"value":value,"updated_at":now()}},upsert=True)
+
+def receipt(order, payment=None):
+    dt=order.get("paid_at") or order.get("created_at")
+    original=float(order.get("amount",0)); discount=float(order.get("discount",0)); final=float(order.get("final_amount",original))
+    return (f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"🧾 <b>HAPPY KEY BOT RECEIPT</b>\n\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"🆔 <b>Order ID:</b> <code>{order['order_id']}</code>\n\n"
+            f"🏷️ <b>Product:</b> {order.get('product_name','-')}\n\n"
+            f"⏱ <b>Duration:</b> {order.get('duration','-')}\n\n"
+            f"💰 <b>Original:</b> ₹{original:.2f}\n\n"
+            f"🎟️ <b>Discount:</b> -₹{discount:.2f}\n\n"
+            f"💳 <b>Paid:</b> ₹{final:.2f}\n\n"
+            f"🔢 <b>UTR:</b> {(payment or {}).get('utr',order.get('utr','-'))}\n\n"
+            f"✅ <b>Status:</b> {order.get('status','-').upper()}\n\n"
+            f"⏱ <b>Date:</b> {dt.strftime('%d/%m/%Y %I:%M %p') if hasattr(dt,'strftime') else dt}\n\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"Support: {SUPPORT_USERNAME}")
+
+
+
+@router.message(Command("fampaystatus"))
+async def fampaystatus(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    from app.famgateway import configured, get_base_url, get_webhook_url, get_api_key
+    key = get_api_key()
+    enabled = get_setting("famgateway_enabled", True)
+    await m.answer(
+        f"⚡ <b>FAMGATEWAY STATUS</b>\n\n"
+        f"Status: {'🟢 ON' if enabled else '🔴 OFF'}\n"
+        f"API key: {'✅ Configured' if key else '❌ Missing'}\n"
+        f"Base URL: <code>{get_base_url()}</code>\n"
+        f"Webhook: <code>{get_webhook_url() or 'Not configured'}</code>\n\n"
+        "Use /fam_setup to configure it from this admin bot.", parse_mode="HTML")
+
+@router.message(Command("fam_setup"))
+async def fam_setup(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    from app.famgateway import get_base_url, get_webhook_url, get_api_key
+    await m.answer(
+        "⚡ <b>FAMGATEWAY API SETUP</b>\n\n"
+        f"Status: {'🟢 ON' if get_setting('famgateway_enabled', True) else '🔴 OFF'}\n"
+        f"API key: {'✅ Configured' if get_api_key() else '❌ Missing'}\n"
+        f"Base URL: <code>{get_base_url()}</code>\n"
+        f"Webhook: <code>{get_webhook_url() or 'Not configured'}</code>\n\n"
+        "Commands:\n"
+        "/setfamkey YOUR_API_KEY\n"
+        "/setfambase https://famgateway.in\n"
+        "/setfamwebhook https://YOUR-DOMAIN/webhooks/famgateway\n"
+        "/setfamapi on|off\n"
+        "/fampaystatus\n\n"
+        "The key is stored in the bot settings database and is not required in the source code.", parse_mode="HTML")
+
+@router.message(Command("setfamkey"))
+async def setfamkey(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2 or len(parts[1].strip())<8:
+        return await m.answer("Usage: /setfamkey YOUR_FAMGATEWAY_API_KEY")
+    key=parts[1].strip()
+    set_setting("famgateway_api_key", key)
+    set_setting("famgateway_enabled", True)
+    await m.answer("✅ FamGateway API key saved securely in bot settings.\n\n⚠️ Delete your message after setup so the key is not visible in chat history.")
+    try:
+        await m.delete()
+    except Exception:
+        pass
+
+@router.message(Command("setfambase"))
+async def setfambase(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2 or not parts[1].startswith("https://"):
+        return await m.answer("Usage: /setfambase https://famgateway.in")
+    set_setting("famgateway_base_url", parts[1].strip().rstrip("/"))
+    await m.answer("✅ FamGateway API base URL updated.")
+
+@router.message(Command("setfamwebhook"))
+async def setfamwebhook(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2 or not parts[1].startswith("https://") or "/webhooks/famgateway" not in parts[1]:
+        return await m.answer("Usage: /setfamwebhook https://YOUR-DOMAIN/webhooks/famgateway")
+    set_setting("famgateway_webhook_url", parts[1].strip())
+    await m.answer("✅ FamGateway webhook URL saved.")
+
+@router.message(Command("setfamapi"))
+async def setfamapi(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2 or parts[1].lower() not in ("on","off"):
+        return await m.answer("Usage: /setfamapi on|off")
+    enabled=parts[1].lower()=="on"
+    set_setting("famgateway_enabled", enabled)
+    await m.answer("⚡ FamGateway automatic payments are now " + ("🟢 ON." if enabled else "🔴 OFF."))
+
+@router.message(Command("setprofit"))
+async def setprofit(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2: return await m.answer("Usage: /setprofit 20")
+    try:v=float(parts[1]); assert 0<=v<=1000
+    except:return await m.answer("Enter a profit percentage from 0 to 1000.")
+    set_setting("api_default_profit_percent",v)
+    await m.answer(f"✅ Default API profit margin set to <b>{v:.2f}%</b>.",parse_mode="HTML")
+
+@router.message(Command("setpayment"))
+async def setpayment(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /setpayment famgateway,wallet")
+    methods=[x.strip().lower() for x in parts[1].split(",") if x.strip()]
+    allowed={"famgateway","wallet"}
+    if not methods or any(x not in allowed for x in methods):return await m.answer("Allowed: famgateway, wallet")
+    set_setting("payment_methods",methods)
+    await m.answer("✅ Payment methods: "+", ".join(methods))
+
+@router.message(Command("setapiprice"))
+async def setapiprice(m:Message):
+    """Set a custom customer price for one API plan.
+
+    Usage: /setapiprice PLAN_OBJECT_ID PRICE
+    The custom price is stored separately from the provider cost and survives API syncs.
+    """
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split()
+    if len(parts)!=3:
+        return await m.answer("Usage: /setapiprice PLAN_OBJECT_ID PRICE\nExample: /setapiprice 66f1... 149")
+    try:
+        pid=ObjectId(parts[1]); price=float(parts[2]); assert price>=0
+    except Exception:
+        return await m.answer("Enter a valid plan ID and a price >= 0.")
+    pl=plans.find_one({"_id":pid})
+    if not pl:
+        return await m.answer("API plan not found.")
+    if not (pl.get("api_provider") or pl.get("api_cost") is not None):
+        return await m.answer("That plan is not an API plan.")
+    plans.update_one({"_id":pid},{"$set":{"custom_price":round(price,2),"price":round(price,2),"normal_price":round(price,2),"reseller_price":round(price,2),"custom_price_enabled":True,"updated_at":now()}})
+    await m.answer(
+        f"✅ Custom API price set.\n\nPlan: <code>{pid}</code>\n"
+        f"Customer price: <b>₹{price:.2f}</b>\n\n"
+        "This custom price will be preserved during /syncapi.", parse_mode="HTML")
+
+@router.message(Command("clearapiprice"))
+async def clearapiprice(m:Message):
+    """Remove a per-plan custom price and restore the default profit price."""
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split()
+    if len(parts)!=2:
+        return await m.answer("Usage: /clearapiprice PLAN_OBJECT_ID")
+    try: pid=ObjectId(parts[1])
+    except Exception: return await m.answer("Enter a valid plan ID.")
+    pl=plans.find_one({"_id":pid})
+    if not pl: return await m.answer("API plan not found.")
+    cost=float(pl.get("api_cost",0) or 0)
+    profit=float(pl.get("profit_percent",get_setting("api_default_profit_percent",20)) or 0)
+    price=round(cost*(1+profit/100),2)
+    plans.update_one({"_id":pid},{"$set":{"custom_price_enabled":False,"price":price,"normal_price":price,"reseller_price":price,"profit_percent":profit,"updated_at":now()},"$unset":{"custom_price":""}})
+    await m.answer(f"✅ Custom price removed. Plan restored to default profit price: ₹{price:.2f}")
+
+@router.message(Command("apiprices"))
+async def apiprices(m:Message):
+    """List API plans and their provider/default/custom prices."""
+    if not is_admin(m.from_user.id): return await deny(m)
+    rows=list(plans.find({"api_cost":{"$exists":True}}).sort([("product_id",1),("sort",1)]).limit(100))
+    if not rows: return await m.answer("No API plans found. Run /syncapi first.")
+    lines=["📋 <b>API CUSTOM PRICES</b>",""]
+    for pl in rows:
+        pid=str(pl["_id"])
+        name=products.find_one({"_id":pl.get("product_id")}) or {}
+        custom=pl.get("custom_price") if pl.get("custom_price_enabled") else None
+        sell=float(pl.get("price",0) or 0)
+        cost=float(pl.get("api_cost",0) or 0)
+        mark=f"CUSTOM ₹{float(custom):.2f}" if custom is not None else f"DEFAULT ₹{sell:.2f}"
+        lines.append(f"<code>{pid}</code> • {name.get('name','API')} • {pl.get('duration','-')}\nCost ₹{cost:.2f} • {mark}")
+    await m.answer("\n\n".join(lines),parse_mode="HTML")
+
+async def _ask_api_product_category(bot, admin_id, product_id):
+    p=products.find_one({"_id":product_id})
+    if not p:
+        return
+    await bot.send_message(
+        admin_id,
+        f"📂 <b>New API product detected</b>\n\n<b>{escape(str(p.get('name','API Product')))}</b>\n\nEnter the category for this product.\n\nExisting categories: {', '.join(map(str, get_setting('categories', []))) or 'none'}\n\nYou can type an existing category or a new category name.",
+        parse_mode="HTML"
+    )
+    # State is tied to the admin chat and survives the async sync handler.
+
+@router.message(Command("syncapi"))
+async def syncapi(m:Message, state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    if not aditya_configured():
+        return await m.answer("ℹ️ Configure the provider first with /api_setup and /setadityakey.")
+    try:
+        api=AdityaResellerAPI()
+        raw=await api.products()
+        services=raw.get("products", raw.get("data", [])) if isinstance(raw,dict) else raw
+        if not isinstance(services,list):
+            return await m.answer("Aditya API returned an unexpected products format.")
+        profit=float(get_setting("api_default_profit_percent",20))
+        created=updated=plans_created=plans_updated=0
+        new_api_products=[]
+        for svc in services:
+            sid=svc.get("id") or svc.get("product_id")
+            slug=str(svc.get("slug") or svc.get("product_slug") or "").strip()
+            if sid is None and not slug: continue
+            key=str(sid if sid is not None else slug)
+            name=str(svc.get("name") or svc.get("product") or svc.get("title") or slug or f"API Service {key}")
+            description=str(svc.get("description") or "")
+            stock=svc.get("stock")
+            durations=svc.get("durations") or svc.get("plans") or svc.get("duration_options") or []
+            if isinstance(durations,dict): durations=[durations]
+            # BALA MOD no longer uses device-bound generation. Keep this
+            # override so a stale provider flag cannot restore the Android ID
+            # prompt on a later /syncapi.
+            is_bala_mod = "bala" in slug.lower() or "bala" in name.lower()
+            device_bound = False if is_bala_mod else bool(svc.get("requires_android_id"))
+            pdoc={"name":name,"description":description,"api_provider":"aditya",
+                  "api_service_id":str(sid) if sid is not None else slug,"api_product_id":sid,
+                  "api_product_slug":slug,"api_stock":stock,"api_requires_android_id":device_bound,
+                  "delivery_type":"api","updated_at":now()}
+            existing_product=products.find_one({"api_provider":"aditya","api_service_id":pdoc["api_service_id"]})
+            if existing_product:
+                # Preserve an already assigned category.
+                existing_category = str(
+                    existing_product.get("category") or ""
+                ).strip()
+
+                # Legacy products using the old "Shop Now" default
+                # must be categorized once by the admin.
+                if existing_category == "Shop Now" and not existing_product.get("category_assigned"):
+                    pdoc["category"] = ""
+                    pdoc["category_assigned"] = False
+                else:
+                    pdoc["category"] = existing_category
+                    pdoc["category_assigned"] = bool(
+                        existing_product.get("category_assigned")
+                        or existing_category
+                    )
+
+                pdoc["active"] = bool(existing_product.get("active", True))
+            else:
+                pdoc["category"] = ""
+                pdoc["category_assigned"] = False
+                pdoc["active"] = False
+
+            r=products.update_one(
+                {"api_provider":"aditya","api_service_id":pdoc["api_service_id"]},
+                {"$set":pdoc,"$setOnInsert":{"created_at":now()}},
+                upsert=True
+            )
+
+            if r.upserted_id:
+                created += 1
+            elif r.modified_count:
+                updated += 1
+
+            # Queue every API product that has not been categorized yet.
+            # After categorization, category_assigned=True prevents
+            # this product from being requested again.
+            if not pdoc.get("category_assigned"):
+                new_api_products.append(pdoc["api_service_id"])
+
+            prod=products.find_one({"api_provider":"aditya","api_service_id":pdoc["api_service_id"]})
+            for d in durations:
+                if not isinstance(d,dict): continue
+                did=d.get("id") or d.get("duration_id")
+                days=d.get("days", d.get("duration_days"))
+                price=d.get("price", d.get("unit_price", d.get("cost")))
+                if did is None or days is None or price is None: continue
+                cost=float(price)
+                existing=plans.find_one({"product_id":prod["_id"],"api_duration_id":int(did)})
+                custom_enabled=bool(existing and existing.get("custom_price_enabled"))
+                custom_price=float(existing.get("custom_price")) if custom_enabled and existing.get("custom_price") is not None else None
+                selling=round(custom_price,2) if custom_enabled else round(cost*(1+profit/100),2)
+
+                # Preserve manually configured customer/reseller prices
+                # for plans that already exist.
+                if existing:
+                    normal_price = float(
+                        existing.get("normal_price",
+                        existing.get("price", selling)) or selling
+                    )
+                    reseller_price = float(
+                        existing.get("reseller_price", normal_price) or normal_price
+                    )
+                else:
+                    normal_price = selling
+                    reseller_price = selling
+                hours_mode=device_bound
+                label=f"{days} hour{'s' if int(days)!=1 else ''}" if hours_mode else f"{days} day{'s' if int(days)!=1 else ''}"
+                pd={"product_id":prod["_id"],"duration":label,"api_duration_id":int(did),
+                    "api_duration_days":int(days),"api_stock":int(d.get("stock", 0) or 0),
+                    "api_cost":cost,"profit_percent":profit,
+                    "normal_price":normal_price,"reseller_price":reseller_price,"price":normal_price,
+                    "custom_price_enabled":custom_enabled,
+                    **({"custom_price":custom_price} if custom_enabled else {}),
+                    "api_requires_android_id":bool(d.get("requires_android_id",device_bound)),
+                    "active":True,"sort":int(did),"updated_at":now()}
+                if existing:
+                    pd.pop("duration", None)  # Preserve admin duration
+                    plans.update_one({"_id":existing["_id"]},{"$set":pd}); plans_updated+=1
+                else:
+                    pd["created_at"]=now(); plans.insert_one(pd); plans_created+=1
+        try:
+            bal=await api.balance()
+            balance=bal.get("balance") if isinstance(bal,dict) else None
+            set_setting("aditya_balance",balance)
+            set_setting("aditya_last_sync",now().isoformat())
+        except Exception:
+            balance=None
+        summary=(f"🔄 <b>Aditya API sync complete</b>\n\nProducts: {len(services)}\nCreated: {created}\nUpdated: {updated}\nPlans created: {plans_created}\nPlans updated: {plans_updated}\nProfit: {profit:.2f}%\nProvider balance: {balance if balance is not None else 'unavailable'}")
+        if new_api_products:
+            await m.answer(summary + f"\n\n📂 <b>{len(new_api_products)} new API product(s) need a category.</b>", parse_mode="HTML")
+            await state.set_state(ApiProductCategory.product_id)
+            await state.update_data(api_pending_products=new_api_products, api_pending_index=0)
+            first=products.find_one({"api_provider":"aditya","api_service_id":new_api_products[0]})
+            await m.answer(
+                f"📂 <b>Category required</b>\n\nProduct: <b>{escape(str(first.get('name','API Product')))}</b>\n\nEnter the category name. If it is new, it will be created automatically.",
+                parse_mode="HTML")
+        else:
+            await m.answer(summary, parse_mode="HTML")
+    except Exception as e:
+        await m.answer(f"❌ Aditya API sync failed: {str(e)[:700]}")
+
+@router.message(ApiProductCategory.product_id)
+async def api_product_category(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+
+    category = (m.text or "").strip()
+    if not category:
+        return await m.answer("Please enter a category name.")
+
+    data = await state.get_data()
+    pending = list(data.get("api_pending_products", []))
+    idx = int(data.get("api_pending_index", 0))
+
+    if idx >= len(pending):
+        await state.clear()
+        return await m.answer("✅ API category assignment is already complete.")
+
+    service_id = pending[idx]
+
+    prod = products.find_one({
+        "api_provider": "aditya",
+        "api_service_id": service_id
+    })
+
+    if not prod:
+        await state.update_data(api_pending_index=idx + 1)
+
+        if idx + 1 < len(pending):
+            next_service_id = pending[idx + 1]
+            nxt = products.find_one({
+                "api_provider": "aditya",
+                "api_service_id": next_service_id
+            })
+
+            if nxt:
+                return await m.answer(
+                    f"⚠️ Product <b>{escape(str(service_id))}</b> was not found.\n\n"
+                    f"📁 <b>Category required</b>\n\n"
+                    f"Product: <b>{escape(str(nxt.get('name', 'API Product')))}</b>\n\n"
+                    f"Enter the category name.",
+                    parse_mode="HTML"
+                )
+
+        await state.clear()
+        return await m.answer(
+            "⚠️ No more API products are waiting for category assignment."
+        )
+
+    settings.update_one(
+        {"key": "categories"},
+        {"$addToSet": {"value": category}},
+        upsert=True
+    )
+
+    products.update_one(
+        {"_id": prod["_id"]},
+        {"$set": {
+            "category": category,
+            "category_assigned": True,
+            "active": True,
+            "updated_at": now()
+        }}
+    )
+
+    idx += 1
+
+    if idx < len(pending):
+        await state.update_data(api_pending_index=idx)
+
+        next_service_id = pending[idx]
+        nxt = products.find_one({
+            "api_provider": "aditya",
+            "api_service_id": next_service_id
+        })
+
+        if nxt:
+            return await m.answer(
+                f"✅ <b>{escape(str(prod.get('name', 'API Product')))}</b> "
+                f"is now listed under <b>{escape(category)}</b>.\n\n"
+                f"📁 <b>Category required</b>\n\n"
+                f"Product: <b>{escape(str(nxt.get('name', 'API Product')))}</b>\n\n"
+                f"Enter the category name.",
+                parse_mode="HTML"
+            )
+
+    await state.clear()
+    return await m.answer(
+        f"🎉 <b>All new API products have been categorized and are now listed.</b>",
+        parse_mode="HTML"
+    )
+
+@router.message(Command("panelstore"))
+async def panelstore_setup(m: Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    await m.answer(
+        "🛍️ <b>PanelStore Setup</b>\n\n"
+        f"API key: {'✅ Configured' if panelstore_configured() else '❌ Missing'}\n"
+        "Commands:\n/setpanelstorekey — save/update API key\n"
+        "/panelstorebalance — check wallet balance\n"
+        "/syncpanelstore — import provider services as products with linked plans\n\n"
+        "Catalog import will not delete old records automatically. Use a backup and review before destructive cleanup.",
+        parse_mode="HTML")
+
+@router.message(Command("setpanelstorekey"))
+async def set_panelstore_key(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    await state.set_state(AdminApiSetup.api_key)
+    await state.update_data(panelstore_key_entry=True)
+    await m.answer("Send the PanelStore API key in your next message. It will be deleted after saving.")
+
+@router.message(Command("panelstorebalance"))
+async def panelstore_balance(m: Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    try:
+        data = await PanelStoreAPI().balance()
+        bal = data.get("balance", data.get("data", data)) if isinstance(data, dict) else data
+        set_setting("panelstore_balance", bal)
+        await m.answer(f"💰 <b>PanelStore balance:</b> {escape(str(bal))}", parse_mode="HTML")
+    except Exception as e:
+        await m.answer(f"❌ PanelStore balance check failed: {escape(str(e)[:400])}", parse_mode="HTML")
+
+@router.message(Command("syncpanelstore"))
+async def sync_panelstore(m: Message):
+    """Import PanelStore services grouped into products with individual plans."""
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+    if not panelstore_configured():
+        return await m.answer("Set the API key first with /setpanelstorekey.")
+    try:
+        raw = await PanelStoreAPI().services()
+        rows = raw.get("services", raw.get("data", raw.get("products", raw.get("result", [])))) if isinstance(raw, dict) else raw
+        if isinstance(rows, dict):
+            rows = list(rows.values())
+        if not isinstance(rows, list):
+            return await m.answer("Unexpected PanelStore services response. No catalog changes made.")
+
+        created = updated = plans_created = plans_updated = skipped = 0
+        customer_pct = float(get_setting("panelstore_customer_percent", 250))
+        reseller_pct = float(get_setting("panelstore_reseller_percent", 75))
+        seen_families = set()
+
+        for svc in rows:
+            if not isinstance(svc, dict):
+                skipped += 1
+                continue
+            pid_raw = svc.get("pid", svc.get("service_id", svc.get("id")))
+            try:
+                pid = int(pid_raw)
+                cost = float(svc.get("price", svc.get("cost", svc.get("rate", svc.get("amount")))))
+            except (TypeError, ValueError):
+                skipped += 1
+                continue
+
+            # Actual PanelStore schema: panel_name is the product family; name is the plan.
+            family = str(svc.get("panel_name") or svc.get("product_name") or svc.get("service_name") or f"PanelStore {pid}").strip()
+            category = str(svc.get("category") or svc.get("category_name") or "PanelStore").strip() or "PanelStore"
+            device = str(svc.get("device_type") or "").strip()
+            device_limit = str(svc.get("device_limit") or "").strip()
+            family_key = "|".join((category.casefold(), family.casefold(), device.casefold()))
+            seen_families.add(family_key)
+
+            details = [f"Category: {category}"]
+            if device:
+                details.append(f"Device: {device}")
+            if device_limit:
+                details.append(f"Device limit: {device_limit}")
+            delivery = str(svc.get("delivery_type") or "").strip()
+            # Delivery metadata is kept out of the customer-facing description.
+            apk_link = str(svc.get("apk_link") or "").strip()
+            feedback = str(svc.get("telegram_feedback") or "").strip()
+            if apk_link:
+                details.append(f"APK: {apk_link}")
+            if feedback:
+                details.append(f"Support: {feedback}")
+
+            prod = products.find_one({"api_provider": "panelstore", "panelstore_family_key": family_key})
+            if not prod:
+                # Reuse an existing product for this PID where possible, retaining its _id.
+                prod = products.find_one({"api_provider": "panelstore", "panelstore_pid": pid})
+            pdoc = {
+                "name": family,
+                "description": "\n".join(details),
+                "category": category,
+                "category_assigned": True,
+                "api_provider": "panelstore",
+                "panelstore_family_key": family_key,
+                "delivery_type": "api",
+                "active": True,
+                "updated_at": now(),
+            }
+            if prod:
+                products.update_one({"_id": prod["_id"]}, {"$set": pdoc, "$unset": {"panelstore_pid": "", "api_service_id": ""}})
+                product_id = prod["_id"]
+                updated += 1
+            else:
+                pdoc["created_at"] = now()
+                product_id = products.insert_one(pdoc).inserted_id
+                created += 1
+
+            plan_name = str(svc.get("name") or svc.get("plan_name") or svc.get("duration") or f"Plan {pid}").strip()
+            duration = str(svc.get("duration") or plan_name).strip()
+            stock_raw = svc.get("stock", svc.get("quantity", svc.get("available")))
+            try:
+                stock = int(stock_raw) if stock_raw is not None else None
+            except (TypeError, ValueError):
+                stock = None
+            customer_price = round(cost * (1 + customer_pct / 100), 2)
+            reseller_price = round(cost * (1 + reseller_pct / 100), 2)
+            pl = plans.find_one({"api_provider": "panelstore", "panelstore_pid": pid})
+            pldoc = {
+                "product_id": product_id,
+                "name": plan_name,
+                "duration": duration,
+                "description": " | ".join(x for x in (device, device_limit, delivery) if x),
+                "api_provider": "panelstore",
+                "panelstore_pid": pid,
+                "api_service_id": str(svc.get("service_id", pid)),
+                "api_cost": cost,
+                "normal_price": customer_price,
+                "reseller_price": reseller_price,
+                "price": customer_price,
+                "active": True,
+                "updated_at": now(),
+                "sort": pid,
+            }
+            if stock is not None:
+                pldoc["api_stock"] = stock
+            if pl:
+                # Refresh prices from the configured markup on every sync.
+                plans.update_one({"_id": pl["_id"]}, {"$set": pldoc})
+                plans_updated += 1
+            else:
+                pldoc["created_at"] = now()
+                plans.insert_one(pldoc)
+                plans_created += 1
+
+        set_setting("panelstore_last_sync", now().isoformat())
+        await m.answer(
+            "✅ <b>PanelStore grouped sync finished</b>\n"
+            f"Categories: {len(set(str(x.get('category') or x.get('category_name') or 'PanelStore') for x in rows if isinstance(x, dict)))}\n"
+            f"Product families created/updated: {created}/{updated}\n"
+            f"Plans created/updated: {plans_created}/{plans_updated}\n"
+            f"Skipped: {skipped}\nCustomer markup: {customer_pct}% | Reseller markup: {reseller_pct}%\n\n"
+            "Each PanelStore PID is stored on its own plan; products are grouped by category, panel name, and device type.",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await m.answer(f"❌ PanelStore sync failed: {escape(str(e)[:500])}", parse_mode="HTML")
+
+@router.message(Command("api_setup"))
+async def api_setup(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    base = settings.find_one({"key":"aditya_api_base_url"})
+    enabled = settings.find_one({"key":"aditya_enabled"})
+    await m.answer(
+        "🔌 <b>RESELLER API SETUP</b>\n\n"
+        f"Status: {'🟢 ON' if enabled and enabled.get('value') else '🔴 OFF'}\n"
+        f"API key: {'✅ Configured' if aditya_configured() else '❌ Missing'}\n"
+        f"Base URL: <code>{(base or {}).get('value','https://adityareseller.shop/aditya/api/reseller')}</code>\n\n"
+        "Commands:\n"
+        "/setadityakey — securely save/update the provider key\n"
+        "/setadityabase URL — change the provider URL\n"
+        "/setapi on|off — enable or disable API sales\n"
+        "/syncapi — import products and plans\n"
+        "/adityabalance — check provider balance",
+        parse_mode="HTML")
+
+@router.message(Command("setadityakey"))
+async def setadityakey(m:Message, state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    await state.set_state(AdminApiSetup.api_key)
+    await m.answer("Send the Aditya API key in your next message. It will be deleted after saving.")
+
+@router.message(AdminApiSetup.api_key)
+async def save_adityakey(m:Message, state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    key=(m.text or "").strip()
+    data = await state.get_data()
+    if data.get("panelstore_key_entry"):
+        if not key or len(key) < 8:
+            return await m.answer("That key looks invalid. Send the API key again.")
+        set_setting("panelstore_api_key", key)
+        await state.clear()
+        try: await m.delete()
+        except Exception: pass
+        return await m.answer("✅ PanelStore API key saved. Run /panelstorebalance to test it, then /syncpanelstore to import the catalog.")
+    if not key or len(key) < 8:
+        return await m.answer("That key looks invalid. Send the API key again.")
+    set_setting("aditya_api_key", key)
+    set_setting("aditya_enabled", True)
+    await state.clear()
+    try: await m.delete()
+    except Exception: pass
+    await m.answer("✅ Aditya API key saved and API sales enabled. Run /syncapi now.")
+
+@router.message(Command("setadityabase"))
+async def setadityabase(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2 or not parts[1].startswith(("http://","https://")):
+        return await m.answer("Usage: /setadityabase https://provider.example/api/reseller")
+    set_setting("aditya_api_base_url", parts[1].strip().rstrip("/"))
+    await m.answer("✅ Aditya API base URL saved.")
+
+@router.message(Command("setapi"))
+async def setapi(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split()
+    if len(parts)!=2 or parts[1].lower() not in ("on","off"):
+        return await m.answer("Usage: /setapi on|off")
+    set_setting("aditya_enabled", parts[1].lower()=="on")
+    await m.answer("✅ Reseller API "+("enabled." if parts[1].lower()=="on" else "disabled."))
+
+@router.message(Command("adityabalance"))
+async def aditya_balance(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    if not aditya_configured():
+        return await m.answer("ℹ️ Configure the provider first with /api_setup and /setadityakey.")
+    try:
+        data=await AdityaResellerAPI().balance()
+        bal=data.get("balance") if isinstance(data,dict) else data
+        set_setting("aditya_balance",bal)
+        await m.answer(f"💰 <b>Aditya reseller balance:</b> {bal}",parse_mode="HTML")
+    except Exception as e:
+        await m.answer(f"❌ Balance check failed: {str(e)[:500]}")
+
+@router.message(Command("addcoupon"))
+async def coupon_start(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    await state.set_state(AddCoupon.code); await m.answer("🎟️ Enter coupon code (e.g. WELCOME20):")
+
+@router.message(AddCoupon.code)
+async def coupon_code(m,state):
+    code=m.text.strip().upper().replace(" ","")
+    if not 3<=len(code)<=30:return await m.answer("Coupon must be 3-30 characters.")
+    if coupons.find_one({"code":code}):return await m.answer("Coupon already exists.")
+    await state.update_data(code=code);await state.set_state(AddCoupon.discount_type)
+    await m.answer("Discount type: percent or fixed")
+
+@router.message(AddCoupon.discount_type)
+async def coupon_type(m,state):
+    v=m.text.strip().lower()
+    if v not in ("percent","fixed"):return await m.answer("Type percent or fixed.")
+    await state.update_data(discount_type=v);await state.set_state(AddCoupon.discount)
+    await m.answer("Discount value (e.g. 20 for 20% or 50 for ₹50):")
+
+@router.message(AddCoupon.discount)
+async def coupon_discount(m,state):
+    try:v=float(m.text.strip()); assert v>0
+    except:return await m.answer("Enter a positive number.")
+    d=await state.get_data()
+    if d["discount_type"]=="percent" and v>100:return await m.answer("Percentage cannot exceed 100.")
+    await state.update_data(discount=v);await state.set_state(AddCoupon.min_order);await m.answer("Minimum order amount (0 for none):")
+
+@router.message(AddCoupon.min_order)
+async def coupon_min(m,state):
+    try:v=float(m.text.strip()); assert v>=0
+    except:return await m.answer("Enter 0 or a valid amount.")
+    await state.update_data(min_order=v);await state.set_state(AddCoupon.max_discount)
+    await m.answer("Maximum discount (0 for unlimited):")
+
+@router.message(AddCoupon.max_discount)
+async def coupon_max(m,state):
+    try:v=float(m.text.strip()); assert v>=0
+    except:return await m.answer("Enter 0 or a valid amount.")
+    await state.update_data(max_discount=v);await state.set_state(AddCoupon.usage_limit)
+    await m.answer("Total usage limit (0 for unlimited):")
+
+@router.message(AddCoupon.usage_limit)
+async def coupon_usage(m,state):
+    try:v=int(m.text.strip()); assert v>=0
+    except:return await m.answer("Enter 0 or a whole number.")
+    await state.update_data(usage_limit=v);await state.set_state(AddCoupon.per_user_limit)
+    await m.answer("Per-user usage limit (0 for unlimited):")
+
+@router.message(AddCoupon.per_user_limit)
+async def coupon_user_limit(m,state):
+    try:v=int(m.text.strip()); assert v>=0
+    except:return await m.answer("Enter 0 or a whole number.")
+    await state.update_data(per_user_limit=v);await state.set_state(AddCoupon.expires)
+    await m.answer("Expiry UTC as YYYY-MM-DD, or 0 for no expiry:")
+
+@router.message(AddCoupon.expires)
+async def coupon_save(m,state):
+    from datetime import datetime, timezone
+    value=m.text.strip()
+    if value=="0": exp=None
+    else:
+        try:exp=datetime.strptime(value,"%Y-%m-%d").replace(hour=23,minute=59,second=59,tzinfo=timezone.utc)
+        except:return await m.answer("Use YYYY-MM-DD or 0.")
+    d=await state.get_data();d.update({"expires_at":exp,"active":True,"used_count":0,"created_at":now()})
+    coupons.insert_one(d);await state.clear()
+    await m.answer(f"✅ Coupon <b>{d['code']}</b> created.",parse_mode="HTML")
+
+@router.message(Command("coupons"))
+async def coupon_list(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    rows=list(coupons.find().sort("created_at",-1))
+    if not rows:return await m.answer("No coupons.")
+    lines=[]
+    for c in rows:
+        val=f"{c['discount']}%" if c["discount_type"]=="percent" else f"₹{c['discount']}"
+        lines.append(f"• <code>{c['code']}</code> — {val} — used {c.get('used_count',0)} — {'🟢' if c.get('active') else '🔴'}")
+    await m.answer("🎟️ <b>Coupons</b>\n\n"+"\n".join(lines),parse_mode="HTML")
+
+@router.message(Command("disablecoupon"))
+async def coupon_disable(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /disablecoupon CODE")
+    r=coupons.update_one({"code":parts[1].strip().upper()},{"$set":{"active":False,"updated_at":now()}})
+    await m.answer("✅ Coupon disabled." if r.modified_count else "Coupon not found.")
+
+@router.message(Command("deletecoupon"))
+async def coupon_delete(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /deletecoupon CODE")
+    r=coupons.delete_one({"code":parts[1].strip().upper()})
+    await m.answer("🗑️ Coupon deleted." if r.deleted_count else "Coupon not found.")
+
+
+@router.message(Command("setqr"))
+async def setqr(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id):return await deny(m)
+    await state.set_state(QRSetup.photo);await m.answer("📷 Send the UPI QR image now.")
+@router.message(QRSetup.photo)
+async def saveqr(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id):return
+    if not m.photo:return await m.answer("Please send a photo.")
+    set_setting("upi_qr_file_id",m.photo[-1].file_id);await state.clear();await m.answer("✅ UPI QR updated.")
+
+    paid=list(orders.find({"status":"completed"}))
+    revenue=sum(float(x.get("final_amount",x.get("amount",0))) for x in paid)
+    today=datetime.now(timezone.utc).date()
+    today_paid=[x for x in paid if hasattr(x.get("paid_at"),"date") and x["paid_at"].date()==today]
+    today_rev=sum(float(x.get("amount",0)) for x in today_paid)
+    await m.answer(
+      f"🛠️ <b>{STORE_NAME} ADMIN PANEL</b>\n\n"
+      f"👥 Users: <b>{users.count_documents({})}</b>\n"
+      f"📦 Active products: <b>{products.count_documents({'active':True})}</b>\n"
+      f"📂 Categories: <b>{len([x for x in products.distinct('category',{'active':True}) if x])}</b>\n"
+      f"🧾 Orders: <b>{orders.count_documents({})}</b>\n"
+      f"⏳ Pending payments: <b>{payments.count_documents({'status':'pending_review'})}</b>\n"
+      f"💰 Total revenue: <b>₹{revenue:.2f}</b>\n"
+      f"📈 Today: <b>₹{today_rev:.2f}</b>\n"
+      f"📈 API services: <b>{products.count_documents({'api_service_id':{'$exists':True,'$ne':''}})}</b>\n\n"
+      "<b>Products</b>\n/addproduct\n/products\n/editproduct ID\n/deleteproduct ID\n"
+      "/addcategory\n/categories\n/deletecategory NAME\n/setproductcategory PRODUCT_ID\n\n"
+      "<b>PanelStore</b>\n/panelstore\n/setpanelstorekey\n/panelstorebalance\n/syncpanelstore\n\n"
+      "<b>Orders & payments</b>\n/orders\n/order ID\n/payments\n\n"
+      "<b>Users</b>\n/users\n/user TELEGRAM_ID\n/blockuser ID\n/unblockuser ID\n\n"
+      "<b>Store</b>\n/settings\n/setstore FIELD VALUE\n/broadcast",
+      parse_mode="HTML", reply_markup=admin_home())
+
+@router.message(Command("addcategory"))
+async def addcategory(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    await state.set_state(AddCategory.name); await m.answer("📂 Enter the new category name:")
+
+@router.message(AddCategory.name)
+async def savecategory(m:Message,state:FSMContext):
+    name=m.text.strip()
+    if not name or len(name)>50: return await m.answer("Enter a category name up to 50 characters.")
+    # Categories are stored separately so empty categories can exist.
+    settings.update_one({"key":"categories"},{"$addToSet":{"value":name}},upsert=True)
+    await state.clear(); await m.answer(f"✅ Category <b>{name}</b> created.",parse_mode="HTML")
+
+@router.message(Command("categories"))
+async def categories_admin(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    explicit=get_setting("categories",[])
+    used=[x for x in products.distinct("category") if x]
+    names=sorted(set((explicit if isinstance(explicit,list) else [])+used))
+    await m.answer("📂 <b>Categories</b>\n\n"+("\n".join(f"• {x}" for x in names) or "No categories."),parse_mode="HTML")
+
+@router.message(Command("deletecategory"))
+async def deletecategory(m:Message, state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /deletecategory NAME")
+    name=parts[1].strip()
+    product_rows=list(products.find({"category":name},{"_id":1}))
+    product_ids=[p["_id"] for p in product_rows]
+    plan_count=plans.count_documents({"product_id":{"$in":product_ids}}) if product_ids else 0
+    explicit=get_setting("categories",[])
+    exists=bool(product_ids) or (isinstance(explicit,list) and name in explicit)
+    if not exists:
+        return await m.answer(f"❌ Category <b>{escape(name)}</b> was not found.",parse_mode="HTML")
+    await state.update_data(delete_category_name=name)
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🗑️ Confirm Permanent Delete",callback_data="deletecategory_confirm",style="danger")],
+        [InlineKeyboardButton(text="❌ Cancel",callback_data="deletecategory_cancel",style="primary")],
+    ])
+    await m.answer(
+        f"⚠️ <b>PERMANENT CATEGORY DELETION</b>\n\n"
+        f"Category: <b>{escape(name)}</b>\n"
+        f"Products to delete: <b>{len(product_ids)}</b>\n"
+        f"Plans to delete: <b>{plan_count}</b>\n\n"
+        "Existing order history will be preserved. This action cannot be undone.",
+        reply_markup=kb,parse_mode="HTML")
+
+@router.callback_query(F.data=="deletecategory_cancel")
+async def deletecategory_cancel(c:CallbackQuery,state:FSMContext):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    await state.update_data(delete_category_name=None)
+    await c.message.edit_text("✅ Category deletion cancelled.")
+    await c.answer()
+
+@router.callback_query(F.data=="deletecategory_confirm")
+async def deletecategory_confirm(c:CallbackQuery,state:FSMContext):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    data=await state.get_data(); name=data.get("delete_category_name")
+    if not name: return await c.answer("Deletion request expired. Run /deletecategory again.",show_alert=True)
+    product_rows=list(products.find({"category":name},{"_id":1}))
+    product_ids=[p["_id"] for p in product_rows]
+    deleted_plans=plans.delete_many({"product_id":{"$in":product_ids}}).deleted_count if product_ids else 0
+    deleted_products=products.delete_many({"_id":{"$in":product_ids}}).deleted_count if product_ids else 0
+    settings.update_one({"key":"categories"},{"$pull":{"value":name}})
+    icons=get_setting("category_icons",{})
+    if isinstance(icons,dict) and name in icons:
+        icons.pop(name,None)
+        settings.update_one({"key":"category_icons"},{"$set":{"value":icons,"updated_at":now()}},upsert=True)
+    await state.update_data(delete_category_name=None)
+    await c.message.edit_text(
+        f"✅ <b>Category permanently deleted</b>\n\n"
+        f"Category: <b>{escape(str(name))}</b>\n"
+        f"Products deleted: <b>{deleted_products}</b>\n"
+        f"Plans deleted: <b>{deleted_plans}</b>",parse_mode="HTML")
+    await c.answer("Category deleted.")
+
+# Existing product creation flow
+@router.message(Command("addproduct"))
+async def add_start(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    await state.set_state(AddProduct.name); await m.answer("📦 Product name:")
+
+@router.message(AddProduct.name)
+async def add_name(m,state): await state.update_data(name=m.text.strip()); await state.set_state(AddProduct.description); await m.answer("Description:")
+
+@router.message(AddProduct.description)
+async def add_desc(m,state): await state.update_data(description=m.text.strip()); await state.set_state(AddProduct.price); await m.answer("Price in INR:")
+
+@router.message(AddProduct.price)
+async def add_price(m,state):
+    try:v=float(m.text.strip()); assert v>0
+    except: return await m.answer("Enter a valid positive price.")
+    await state.update_data(price=v); await state.set_state(AddProduct.category)
+    cats=get_setting("categories",[])
+    await m.answer("Category:\n"+("\n".join(f"• {x}" for x in cats) if isinstance(cats,list) and cats else "Type a new category."))
+
+@router.message(AddProduct.category)
+async def add_category(m,state):
+    cat=m.text.strip()
+    await state.update_data(category=cat)
+    # Automatically register new category
+    settings.update_one({"key":"categories"},{"$addToSet":{"value":cat}},upsert=True)
+    await state.set_state(AddProduct.delivery_type); await m.answer("Delivery type: file / text / url")
+
+@router.message(AddProduct.delivery_type)
+async def add_type(m,state):
+    v=m.text.strip().lower()
+    if v not in ("file","text","url"): return await m.answer("Choose file, text, or url.")
+    await state.update_data(delivery_type=v); await state.set_state(AddProduct.delivery_value)
+    await m.answer("Send the product file, text, or URL:")
+
+@router.message(AddProduct.delivery_value)
+async def add_value(m,state):
+    d=await state.get_data()
+    if d["delivery_type"]=="file":
+        if not m.document:return await m.answer("Send the product as a document.")
+        value=m.document.file_id
+    else:
+        value=(m.text or "").strip()
+        if not value:return await m.answer("Please provide a value.")
+    products.insert_one({**d,"delivery_value":value,"active":True,"created_at":now(),"updated_at":now()})
+    await state.clear(); await m.answer("✅ Product added.")
+
+async def _answer_chunks(m: Message, text: str, parse_mode: str = "HTML", chunk_size: int = 3500):
+    """Send long admin listings without hitting Telegram's 4096 character limit."""
+    text = text or ""
+    if len(text) <= chunk_size:
+        return await m.answer(text, parse_mode=parse_mode)
+    lines = text.split("\n")
+    chunk = []
+    size = 0
+    for line in lines:
+        extra = len(line) + 1
+        if chunk and size + extra > chunk_size:
+            await m.answer("\n".join(chunk), parse_mode=parse_mode)
+            chunk = []
+            size = 0
+        chunk.append(line)
+        size += extra
+    if chunk:
+        await m.answer("\n".join(chunk), parse_mode=parse_mode)
+
+@router.message(Command("products"))
+async def product_list(m: Message):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+    rows = list(products.find().sort("created_at", -1).limit(300))
+    if not rows:
+        return await m.answer("No products/services found.")
+
+    lines = ["📦 <b>PRODUCTS / SERVICES</b>", ""]
+    for p in rows:
+        mongo_id = str(p.get("_id", "-"))
+        name = escape(str(p.get("name") or "Unnamed service"))
+        active = "🟢" if p.get("active", True) else "🔴"
+        api_service_id = p.get("api_service_id")
+        plan_count = plans.count_documents({"product_id": p.get("_id")})
+        lines.append(f"{active} <b>{name}</b>")
+        lines.append(f"Service Object ID: <code>{mongo_id}</code>")
+        if api_service_id not in (None, ""):
+            lines.append(f"API Service ID: <code>{api_service_id}</code>")
+        lines.append(f"Category: <b>{escape(str(p.get('category') or 'Not assigned'))}</b>")
+        lines.append(f"Plans: <b>{plan_count}</b>")
+        lines.append("")
+
+    lines.append("Use <code>/plans SERVICE_ID</code> with either the Service Object ID or API Service ID.")
+    await _answer_chunks(m, "\n".join(lines))
+
+@router.message(Command("deleteproduct"))
+async def delete_product(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /deleteproduct PRODUCT_ID")
+    try:oid=ObjectId(parts[1])
+    except:return await m.answer("Invalid product ID.")
+    r=products.update_one({"_id":oid},{"$set":{"active":False,"updated_at":now()}})
+    await m.answer("✅ Product deactivated." if r.modified_count else "Product not found.")
+
+@router.message(Command("editproduct"))
+async def edit_product(m,state):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /editproduct PRODUCT_ID")
+    try:oid=ObjectId(parts[1])
+    except:return await m.answer("Invalid product ID.")
+    if not products.find_one({"_id":oid}):return await m.answer("Product not found.")
+    await state.update_data(product_id=oid); await state.set_state(EditProduct.field)
+    await m.answer("Field: name / description / price / category / delivery_value\n\nFor category, send an existing category or a new category name.")
+
+@router.message(EditProduct.field)
+async def edit_field(m,state):
+    if m.text.strip().lower() not in {"name","description","price","category","delivery_value"}:return await m.answer("Invalid field.")
+    await state.update_data(field=m.text.strip().lower()); await state.set_state(EditProduct.value); await m.answer("New value:")
+
+@router.message(EditProduct.value)
+async def edit_value(m,state):
+    d=await state.get_data();v=m.text.strip()
+    if d["field"]=="price":
+        try:v=float(v)
+        except:return await m.answer("Invalid price.")
+    if d["field"]=="category":settings.update_one({"key":"categories"},{"$addToSet":{"value":v}},upsert=True)
+    products.update_one({"_id":d["product_id"]},{"$set":{d["field"]:v,"updated_at":now()}})
+    await state.clear();await m.answer("✅ Product updated.")
+
+# User management
+@router.message(Command("setproductcategory"))
+async def set_product_category_start(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+    parts = m.text.split(maxsplit=1)
+    if len(parts) != 2:
+        return await m.answer("Usage: /setproductcategory PRODUCT_ID")
+    try:
+        oid = ObjectId(parts[1].strip())
+    except Exception:
+        return await m.answer("Invalid product ID.")
+    product = products.find_one({"_id": oid})
+    if not product:
+        return await m.answer("Product not found.")
+    await state.update_data(product_id=oid, field="category")
+    await state.set_state(EditProduct.value)
+    cats = get_setting("categories", [])
+    listing = "\n".join(f"• {x}" for x in cats) if isinstance(cats, list) and cats else "No categories created yet."
+    await m.answer(
+        f"📂 <b>Set category</b>\n\nProduct: <b>{escape(str(product.get('name','Product')))}</b>\n\n"
+        f"Existing categories:\n{listing}\n\nSend an existing category or a new category name.",
+        parse_mode="HTML"
+    )
+
+@router.message(Command("users"))
+async def users_list(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    rows=list(users.find().sort("updated_at",-1).limit(50))
+    await m.answer("👥 <b>Recent users</b>\n\n"+("\n".join(
+      f"• <code>{u['telegram_id']}</code> @{u.get('username') or '-'} {'🚫' if u.get('blocked') else '🟢'}" for u in rows) or "No users."),parse_mode="HTML")
+
+@router.message(Command("user"))
+async def user_detail(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /user TELEGRAM_ID")
+    try:uid=int(parts[1])
+    except:return await m.answer("Invalid ID.")
+    u=users.find_one({"telegram_id":uid}); os=list(orders.find({"telegram_id":uid}).sort("created_at",-1).limit(10))
+    if not u:return await m.answer("User not found.")
+    await m.answer(f"👤 <b>User</b>\nID: <code>{uid}</code>\nUsername: @{u.get('username') or '-'}\n"
+                    f"Blocked: {u.get('blocked',False)}\nOrders: {orders.count_documents({'telegram_id':uid})}\n\n"
+                    + ("\n".join(f"• {o['order_id']} • ₹{o['amount']:.2f} • {o['status']}" for o in os) or "No orders."),parse_mode="HTML")
+
+@router.message(Command("blockuser"))
+async def block(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    try:uid=int(m.text.split(maxsplit=1)[1])
+    except:return await m.answer("Usage: /blockuser TELEGRAM_ID")
+    users.update_one({"telegram_id":uid},{"$set":{"blocked":True,"updated_at":now()}})
+    await m.answer("🚫 User blocked.")
+
+@router.message(Command("unblockuser"))
+async def unblock(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    try:uid=int(m.text.split(maxsplit=1)[1])
+    except:return await m.answer("Usage: /unblockuser TELEGRAM_ID")
+    users.update_one({"telegram_id":uid},{"$set":{"blocked":False,"updated_at":now()}})
+    await m.answer("✅ User unblocked.")
+
+# Orders, receipts, statistics
+@router.message(Command("orders"))
+async def order_list(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    rows=list(orders.find().sort("created_at",-1).limit(40))
+    await m.answer("\n".join(f"<code>{o['order_id']}</code> • {o['product_name']} • ₹{o['amount']:.2f} • {o['status']}" for o in rows) or "No orders.",parse_mode="HTML")
+
+@router.message(Command("order"))
+async def order_detail(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /order ORDER_ID")
+    o=orders.find_one({"order_id":parts[1]})
+    if not o:return await m.answer("Order not found.")
+    p=payments.find_one({"order_id":o["order_id"]})
+    await m.answer(receipt(o,p),parse_mode="HTML")
+
+@router.message(Command("payments"))
+async def payment_list(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    rows=list(payments.find({"status":"pending_review"}).sort("created_at",-1).limit(30))
+    reseller_rows=list(reseller_payments.find({"status":"pending_review"}).sort("created_at",-1).limit(30))
+    if not rows and not reseller_rows:return await m.answer("No pending payments.")
+    for p in rows:
+        cap=f"🧾 Order: {p['order_id']}\nAmount: ₹{p['amount']:.2f}\nUTR: {p.get('utr','')}"
+        if p.get("photo_id"):await m.answer_photo(p["photo_id"],caption=cap,reply_markup=review(p["order_id"]))
+        else:await m.answer(cap,reply_markup=review(p["order_id"]))
+    for r in reseller_rows:
+        kind=r.get("kind","topup")
+        identifier=r.get("upgrade_id") or r.get("topup_id")
+        cap=f"💎 {kind.upper()}\nUser: {r['telegram_id']}\nAmount: ₹{float(r['amount']):.2f}\nUTR: {r.get('utr','')}\nID: {identifier}"
+        markup=review(identifier,"reseller" if kind=="upgrade" else "wallet")
+        if r.get("photo_id"):await m.answer_photo(r["photo_id"],caption=cap,reply_markup=markup)
+        else:await m.answer(cap,reply_markup=markup)
+
+@router.callback_query(F.data.startswith("approve:"))
+async def approve(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    oid=c.data.split(":",1)[1];o=orders.find_one({"order_id":oid});pay=payments.find_one({"order_id":oid,"status":"pending_review"})
+    if not o or not pay:return await c.answer("Payment not found.",show_alert=True)
+    payments.update_one({"_id":pay["_id"]},{"$set":{"status":"approved","reviewed_by":c.from_user.id,"updated_at":now()}})
+    # Manual payment is considered verified only after admin approval. Use the common fulfillment
+    # path so API services (including Aditya-generated keys) are delivered only after approval.
+    await fulfill_order(c.bot, oid, "upi", pay.get("utr") or oid)
+    try:await c.message.edit_caption(caption=f"✅ APPROVED\nOrder: {oid}")
+    except:pass
+    await c.answer("Approved, payment recorded and service fulfillment started.")
+
+@router.callback_query(F.data.startswith("reject:"))
+async def reject(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    oid=c.data.split(":",1)[1];o=orders.find_one({"order_id":oid});pay=payments.find_one({"order_id":oid,"status":"pending_review"})
+    if not o or not pay:return await c.answer("Payment not found.",show_alert=True)
+    release_credit(o["telegram_id"], float(o.get("referral_discount", 0)))
+    orders.update_one({"order_id":oid},{"$set":{"status":"payment_rejected","updated_at":now()}})
+    payments.update_one({"_id":pay["_id"]},{"$set":{"status":"rejected","reviewed_by":c.from_user.id,"updated_at":now()}})
+    await c.bot.send_message(o["telegram_id"],f"❌ Payment rejected for <code>{oid}</code>.\nSupport: {SUPPORT_USERNAME}",parse_mode="HTML")
+    await c.answer("Rejected.")
+
+@router.message(Command("setforcechannel"))
+async def setforcechannel(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=2)
+    chat_id=None; link=None
+    if m.reply_to_message and getattr(m.reply_to_message,"forward_origin",None):
+        origin=m.reply_to_message.forward_origin
+        chat=getattr(origin,"chat",None)
+        if chat:
+            chat_id=chat.id
+            link=parts[1] if len(parts)>=2 and parts[1].startswith("http") else get_setting("force_channel_link","")
+    elif len(parts)>=2:
+        chat_id=parts[1]
+        link=parts[2] if len(parts)>=3 else ""
+    if chat_id is None:
+        return await m.answer("Usage: /setforcechannel CHAT_ID INVITE_LINK\n\nFor a private channel, you can also reply to a forwarded post from that channel with /setforcechannel INVITE_LINK")
+    try: chat_id=int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+    except: pass
+    if not link:
+        return await m.answer("Please provide the channel invite/public link too. Example: /setforcechannel -1001234567890 https://t.me/+abc")
+    set_setting("force_channel_id",chat_id)
+    set_setting("force_channel_link",link)
+    set_setting("force_channel_enabled",True)
+    users.update_many({"telegram_id":{"$nin":ADMIN_IDS}},{"$set":{"force_channel_verified":False,"updated_at":now()}})
+    await m.answer(f"✅ Force channel enabled.\n\nChat ID: <code>{chat_id}</code>\nLink: {link}\n\nExisting users will verify the new channel on their next /start.",parse_mode="HTML")
+
+@router.message(Command("disableforcechannel"))
+async def disableforcechannel(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    set_setting("force_channel_enabled",False)
+    await m.answer("✅ Force channel disabled.")
+
+@router.message(Command("setlogchannel"))
+async def setlogchannel(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    parts=m.text.split(maxsplit=2)
+    chat_id=None; link=None
+    if m.reply_to_message and getattr(m.reply_to_message,"forward_origin",None):
+        origin=m.reply_to_message.forward_origin
+        chat=getattr(origin,"chat",None)
+        if chat:
+            chat_id=chat.id
+            link=parts[1] if len(parts)>=2 and parts[1].startswith("http") else get_setting("log_channel_link",DEFAULT_LOG_CHANNEL_LINK)
+    elif len(parts)>=2:
+        chat_id=parts[1]
+        link=parts[2] if len(parts)>=3 else get_setting("log_channel_link",DEFAULT_LOG_CHANNEL_LINK)
+    if chat_id is None:
+        return await m.answer("Usage: /setlogchannel CHAT_ID [LINK]\n\nFor a private channel, forward one post from the channel to this bot and reply to it with /setlogchannel")
+    try: chat_id=int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+    except: pass
+    set_setting("log_channel_id",chat_id)
+    set_setting("log_channel_link",link or DEFAULT_LOG_CHANNEL_LINK)
+    await m.answer(f"✅ Log channel configured.\n\nChat ID: <code>{chat_id}</code>\nLink: {link or DEFAULT_LOG_CHANNEL_LINK}",parse_mode="HTML")
+    await log_event(m.bot,"Log channel test",f"Configured by admin <code>{m.from_user.id}</code>")
+
+@router.message(Command("channelsettings"))
+async def channelsettings(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    await m.answer(
+        "📢 <b>CHANNEL SETTINGS</b>\n\n"
+        f"Force channel: {'🟢 ON' if get_setting('force_channel_enabled',False) else '🔴 OFF'}\n"
+        f"Force ID: <code>{get_setting('force_channel_id','Not set')}</code>\n"
+        f"Force link: {get_setting('force_channel_link','Not set')}\n\n"
+        f"Log ID: <code>{get_setting('log_channel_id','Not set')}</code>\n"
+        f"Log link: {get_setting('log_channel_link',DEFAULT_LOG_CHANNEL_LINK)}\n\n"
+        "Commands: /setforcechannel /disableforcechannel /setlogchannel",parse_mode="HTML")
+
+@router.message(Command("settings"))
+async def settings_cmd(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    await m.answer(f"⚙️ <b>Store Settings</b>\n\nStore: {get_setting('store_name',STORE_NAME)}\n"
+                    f"Description: {get_setting('store_description',STORE_DESCRIPTION)}\n"
+                    f"UPI: {get_setting('upi_id',UPI_ID)}\nCurrency: {CURRENCY}\nSupport: {SUPPORT_USERNAME}\n\n"
+                    "Change with: /setstore store_name VALUE\n/setstore store_description VALUE\n/setstore upi_id VALUE",parse_mode="HTML")
+
+@router.message(Command("setstore"))
+async def setstore(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=2)
+    if len(parts)<3:return await m.answer("Usage: /setstore FIELD VALUE")
+    field=parts[1]
+    if field not in {"store_name","store_description","upi_id"}:return await m.answer("Allowed: store_name, store_description, upi_id")
+    set_setting(field,parts[2]);await m.answer("✅ Store setting updated.")
+
+@router.message(Command("broadcast"))
+async def broadcast_start(m,state):
+    if not is_admin(m.from_user.id):return await deny(m)
+    await state.set_state(Broadcast.message);await m.answer("Send the message to broadcast:")
+
+@router.message(Broadcast.message)
+async def broadcast_send(m,state):
+    if not is_admin(m.from_user.id):return
+    n=0
+    for u in users.find({},{"telegram_id":1}):
+        if u.get("blocked"):continue
+        try:await m.bot.copy_message(u["telegram_id"],m.chat.id,m.message_id);n+=1
+        except:pass
+    await state.clear();await m.answer(f"📢 Broadcast sent to {n} users.")
+
+
+# ---------- Reseller / plan / dashboard controls ----------
+
+@router.callback_query(F.data=="adm_stats")
+async def adm_stats(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    completed=orders.count_documents({"status":"completed"})
+    revenue=sum(float(x.get("final_amount",x.get("amount",0))) for x in orders.find({"status":"completed"}))
+    res=users.count_documents({"reseller":True})
+    await c.message.edit_text(f"📊 <b>STATISTICS</b>\n\n👥 Users: {users.count_documents({})}\n💎 Active resellers: {res}\n📦 Completed orders: {completed}\n💰 Revenue: ₹{revenue:.2f}\n⏳ Pending payments: {payments.count_documents({'status':'pending_review'})}",reply_markup=admin_home(),parse_mode="HTML");await c.answer()
+
+@router.callback_query(F.data=="adm_channels")
+async def adm_channels(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.edit_text(
+      "📢 <b>CHANNELS & LOGS</b>\n\n"
+      f"Force channel: {'🟢 ON' if get_setting('force_channel_enabled',False) else '🔴 OFF'}\n"
+      f"Force ID: <code>{get_setting('force_channel_id','Not set')}</code>\n"
+      f"Force link: {get_setting('force_channel_link','Not set')}\n\n"
+      f"Log channel ID: <code>{get_setting('log_channel_id','Not set')}</code>\n"
+      f"Log channel link: {get_setting('log_channel_link',DEFAULT_LOG_CHANNEL_LINK)}\n\n"
+      "<b>Setup commands</b>\n"
+      "/setforcechannel CHAT_ID INVITE_LINK\n"
+      "/disableforcechannel\n"
+      "/setlogchannel CHAT_ID [LINK]\n\n"
+      "For a private channel, forward one post from that channel to the bot and reply to it with the relevant command. The bot must be a member/admin of the channel.",
+      reply_markup=admin_home(),parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data=="poweradmin")
+async def power_admin_button(c: CallbackQuery):
+    if not is_admin(c.from_user.id):
+        return await c.answer("Not allowed", show_alert=True)
+    await power_admin(c.message, admin_id=c.from_user.id)
+    await c.answer()
+
+@router.callback_query(F.data=="adm_settings")
+async def adm_settings(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.edit_text(
+      "⚙️ <b>STORE SETTINGS</b>\n\n"
+      f"Reseller registration: {'🟢 ON' if get_setting('reseller_enabled',True) else '🔴 OFF'}\n"
+      f"Tutorial video: {get_setting('tutorial_url','Not set')}\n"
+      f"UPI: {get_setting('upi_id',UPI_ID)}\n"
+      f"Force channel: {'🟢 ON' if get_setting('force_channel_enabled',False) else '🔴 OFF'}\n"
+      f"Log channel: <code>{get_setting('log_channel_id','Not set')}</code>\n\n"
+      "Commands:\n/setreseller on|off\n/settutorial URL\n/setstore upi_id VALUE\n/setforcechannel CHAT_ID INVITE_LINK\n/disableforcechannel\n/setlogchannel CHAT_ID [LINK]",
+      reply_markup=admin_home(),parse_mode="HTML");await c.answer()
+
+@router.callback_query(F.data=="adm_api")
+async def adm_api(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    base=settings.find_one({"key":"aditya_api_base_url"})
+    enabled=settings.find_one({"key":"aditya_enabled"})
+    await c.message.edit_text(
+      "🔌 <b>RESELLER API CENTER</b>\n\n"
+      f"Status: {'🟢 ON' if enabled and enabled.get('value') else '🔴 OFF'}\n"
+      f"API key: {'✅ Configured' if aditya_configured() else '❌ Missing'}\n"
+      f"Base URL: <code>{(base or {}).get('value','https://adityareseller.shop/aditya/api/reseller')}</code>\n\n"
+      "<b>API commands</b>\n"
+      "/setadityakey — save/update provider key\n"
+      "/setadityabase URL — change provider URL\n"
+      "/setapi on|off — enable/disable API sales\n"
+      "/syncapi — import products, plans, prices and stock\n"
+      "/adityabalance — check provider balance\n"
+      "/setprofit 20 — set default profit margin\n"
+      "/apiprices — view API plan prices\n"
+      "/setapiprice PLAN_ID PRICE — override a plan price\n"
+      "/clearapiprice PLAN_ID — restore calculated price\n\n"
+      "<b>FamGateway payment API</b>\n"
+      "/fam_setup — configure/view FamGateway\n"
+      "/setfamkey API_KEY — save API key\n"
+      "/setfambase URL — set API base URL\n"
+      "/setfamwebhook URL — set webhook URL\n"
+      "/setfamapi on|off — enable/disable automatic UPI\n"
+      "/fampaystatus — view payment API status",
+      reply_markup=admin_home(),parse_mode="HTML")
+    await c.answer()
+
+@router.message(Command("setreseller"))
+async def setreseller(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2 or parts[1].lower() not in ("on","off"):return await m.answer("Usage: /setreseller on|off")
+    set_setting("reseller_enabled",parts[1].lower()=="on")
+    await m.answer("💎 Reseller registration "+("enabled." if parts[1].lower()=="on" else "disabled. Existing resellers are unchanged."))
+
+@router.message(Command("setludoreward"))
+async def set_ludo_reward(m: Message):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+    parts = m.text.split()
+    if len(parts) != 3:
+        return await m.answer("Usage: /setludoreward NUMBER AMOUNT\nExample: /setludoreward 6 50")
+    try:
+        number = int(parts[1]); reward = float(parts[2])
+        if number not in range(1, 7) or reward < 0:
+            raise ValueError
+    except Exception:
+        return await m.answer("NUMBER must be 1-6 and AMOUNT must be ₹0 or greater.")
+    rewards = get_setting("ludo_prizes_inr", {str(i): 0 for i in range(1, 7)})
+    if not isinstance(rewards, dict):
+        rewards = {str(i): 0 for i in range(1, 7)}
+    rewards[str(number)] = reward
+    set_setting("ludo_prizes_inr", rewards)
+    await m.answer(f"✅ Ludo prize for <b>{number}</b> set to <b>₹{reward:.2f}</b>.", parse_mode="HTML")
+
+@router.message(Command("settutorial"))
+async def settutorial(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /settutorial VIDEO_URL")
+    set_setting("tutorial_url",parts[1].strip());await m.answer("🎬 Tutorial video updated.")
+
+@router.message(Command("addplan"))
+async def addplan_start(m,state:FSMContext):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /addplan SERVICE_OBJECT_ID")
+    try:pid=ObjectId(parts[1])
+    except:return await m.answer("Invalid service/product ID.")
+    if not products.find_one({"_id":pid}):return await m.answer("Service not found.")
+    await state.update_data(product_id=pid);await state.set_state(AddPlan.duration);await m.answer("Plan duration (e.g. 1 Day, 3 Days, 7 Days):")
+
+@router.message(AddPlan.duration)
+async def plan_duration(m,state):
+    await state.update_data(duration=m.text.strip());await state.set_state(AddPlan.normal_price);await m.answer("Normal-user price in INR:")
+
+@router.message(AddPlan.normal_price)
+async def plan_normal(m,state):
+    try:v=float(m.text.strip());assert v>=0
+    except:return await m.answer("Enter a valid price.")
+    await state.update_data(normal_price=v);await state.set_state(AddPlan.reseller_price);await m.answer("Reseller price in INR:")
+
+@router.message(AddPlan.reseller_price)
+async def plan_reseller(m,state):
+    try:v=float(m.text.strip());assert v>=0
+    except:return await m.answer("Enter a valid price.")
+    await state.update_data(reseller_price=v);await state.set_state(None)
+    d=await state.get_data()
+    # Ask delivery content after price via a compact follow-up command.
+    pid=d["product_id"]
+    plans.insert_one({"product_id":pid,"duration":d["duration"],"normal_price":d["normal_price"],"reseller_price":v,
+                      "active":True,"delivery_type":"text","delivery_value":"","created_at":now(),"updated_at":now()})
+    await m.answer("✅ Plan created. Use /editplan PLAN_ID delivery_type to set delivery, or edit prices later.")
+
+@router.message(Command("plans"))
+async def list_plans(m: Message):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+
+    parts = (m.text or "").split(maxsplit=1)
+    q = {}
+    selected_product = None
+    if len(parts) == 2:
+        service_key = parts[1].strip()
+        # Accept both the MongoDB service ObjectId shown by /products and the
+        # external API service ID imported by /syncapi.
+        try:
+            oid = ObjectId(service_key)
+            selected_product = products.find_one({"_id": oid})
+        except Exception:
+            selected_product = None
+        if not selected_product:
+            selected_product = products.find_one({"api_service_id": service_key})
+        if not selected_product:
+            selected_product = products.find_one({"api_product_slug": service_key})
+        if not selected_product:
+            return await m.answer(
+                "Service not found. Run /products and copy either the Service Object ID "
+                "or API Service ID shown there."
+            )
+        q["product_id"] = selected_product["_id"]
+
+    rows = list(plans.find(q).sort([("product_id", 1), ("sort", 1), ("created_at", -1)]).limit(300))
+    if not rows:
+        return await m.answer("No plans found for this service.")
+
+    lines = ["📋 <b>PLANS</b>", ""]
+    if selected_product:
+        lines.append(f"Service: <b>{escape(str(selected_product.get('name', 'Unnamed service')))}</b>")
+        lines.append(f"Service Object ID: <code>{selected_product['_id']}</code>")
+        if selected_product.get("api_service_id") not in (None, ""):
+            lines.append(f"API Service ID: <code>{selected_product.get('api_service_id')}</code>")
+        lines.append("")
+
+    product_cache = {}
+    for pl in rows:
+        product_id = pl.get("product_id")
+        if product_id not in product_cache:
+            product_cache[product_id] = products.find_one({"_id": product_id}) or {}
+        prod = product_cache[product_id]
+        normal = float(pl.get("normal_price", pl.get("price", 0)) or 0)
+        reseller = float(pl.get("reseller_price", normal) or normal)
+        status = "🟢" if pl.get("active", True) else "🔴"
+        lines.append(f"{status} <b>{escape(str(prod.get('name', 'Service')))}</b> • {escape(str(pl.get('duration', 'Plan')))}")
+        lines.append(f"Plan ID: <code>{pl.get('_id')}</code>")
+        lines.append(f"Normal: ₹{normal:.2f} • Reseller: ₹{reseller:.2f}")
+        if pl.get("api_duration_id") is not None:
+            lines.append(f"API Duration ID: <code>{pl.get('api_duration_id')}</code>")
+        lines.append("")
+
+    lines.append("Manual plan: <code>/editplan PLAN_ID normal_price 149</code>")
+    lines.append("API plan: <code>/setapiprice PLAN_ID 149</code> (survives /syncapi)")
+    await _answer_chunks(m, "\n".join(lines))
+
+@router.message(Command("deleteplan"))
+async def deleteplan(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    parts=m.text.split(maxsplit=1)
+    if len(parts)!=2:return await m.answer("Usage: /deleteplan PLAN_ID")
+    try:pid=ObjectId(parts[1])
+    except:return await m.answer("Invalid plan ID.")
+    r=plans.update_one({"_id":pid},{"$set":{"active":False,"updated_at":now()}})
+    await m.answer("🗑️ Plan disabled." if r.modified_count else "Plan not found.")
+
+@router.message(Command("editplan"))
+async def editplan(m: Message):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+    parts = (m.text or "").split(maxsplit=3)
+    if len(parts) != 4:
+        return await m.answer(
+            "Usage: /editplan PLAN_ID FIELD VALUE\n"
+            "Fields: duration, normal_price, reseller_price, delivery_value\n\n"
+            "Example: /editplan PLAN_ID duration 7 Days"
+        )
+    try:
+        pid = ObjectId(parts[1])
+    except Exception:
+        return await m.answer("Invalid plan ID. Run /plans to copy the Plan ID.")
+    field = parts[2].strip().lower()
+    if field not in {"duration", "normal_price", "reseller_price", "delivery_value"}:
+        return await m.answer("Invalid field.")
+    value = parts[3].strip()
+    if field in {"normal_price", "reseller_price"}:
+        try:
+            value = float(value)
+            if value < 0:
+                raise ValueError
+        except Exception:
+            return await m.answer("Invalid price.")
+    pl = plans.find_one({"_id": pid})
+    if not pl:
+        return await m.answer("Plan not found.")
+    r = plans.update_one({"_id": pid}, {"$set": {field: value, "updated_at": now()}})
+    note = ""
+    if (pl.get("api_provider") or pl.get("api_cost") is not None) and field in {"normal_price", "reseller_price"}:
+        note = "\n\nℹ️ This is an API plan. Use /setapiprice PLAN_ID PRICE if you want the price to survive the next /syncapi."
+    await m.answer(("✅ Plan updated." if r.modified_count else "No change was needed.") + note)
+
+@router.callback_query(F.data=="adm_plans")
+async def adm_plans(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.answer("📋 <b>PLAN MANAGEMENT</b>\n\n/products — show service IDs\n/plans SERVICE_ID — list plans (Mongo or API service ID)\n/addplan SERVICE_ID\n/editplan PLAN_ID FIELD VALUE\n/setapiprice PLAN_ID PRICE — API plans\n/deleteplan PLAN_ID",parse_mode="HTML");await c.answer()
+
+@router.callback_query(F.data=="adm_products")
+async def adm_products(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.answer("📦 <b>PRODUCT / SERVICE MANAGEMENT</b>\n\n/addproduct\n/products\n/editproduct ID\n/deleteproduct ID",parse_mode="HTML");await c.answer()
+
+@router.callback_query(F.data=="adm_orders")
+async def adm_orders(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.answer("/orders\n/order ORDER_ID",parse_mode="HTML");await c.answer()
+
+@router.callback_query(F.data=="adm_users")
+async def adm_users(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.answer("/users\n/user TELEGRAM_ID\n/blockuser ID\n/unblockuser ID");await c.answer()
+
+@router.callback_query(F.data=="adm_coupons")
+async def adm_coupons(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.answer("/coupons\n/addcoupon\n/disablecoupon CODE\n/deletecoupon CODE");await c.answer()
+
+@router.callback_query(F.data=="adm_payments")
+async def adm_payments(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.answer("/payments");await c.answer()
+
+@router.callback_query(F.data=="adm_resellers")
+async def adm_resellers(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    rows=list(users.find({"reseller":True}).sort("last_service_purchase",-1).limit(50))
+    if not rows:return await c.message.answer("No active resellers.")
+    text="\n".join(f"• <code>{u['telegram_id']}</code> • ₹{float(u.get('balance',0)):.2f}" for u in rows)
+    await c.message.answer("💎 <b>ACTIVE RESELLERS</b>\n\n"+text,parse_mode="HTML");await c.answer()
+
+# Wallet top-up and reseller approval
+@router.message(Command("resellerpayments"))
+async def resellerpayments_cmd(m):
+    if not is_admin(m.from_user.id):return await deny(m)
+    rows=list(reseller_payments.find({"status":"pending_review"}).sort("created_at",-1).limit(30))
+    if not rows:return await m.answer("No pending reseller payments.")
+    for r in rows:
+        kind=r.get("kind","topup")
+        cap=f"💎 {kind.upper()}\nUser: {r['telegram_id']}\nAmount: ₹{r['amount']:.2f}\nUTR: {r.get('utr','')}\nID: {r.get('upgrade_id') or r.get('topup_id')}"
+        if r.get("photo_id"):
+            await m.answer_photo(r["photo_id"],caption=cap,reply_markup=review(r.get("upgrade_id") or r.get("topup_id"),"reseller" if kind=="upgrade" else "wallet"))
+        else: await m.answer(cap,reply_markup=review(r.get("upgrade_id") or r.get("topup_id"),"reseller" if kind=="upgrade" else "wallet"))
+
+@router.callback_query(F.data.startswith("approve_reseller:"))
+async def approve_reseller(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    oid=c.data.split(":",1)[1];r=reseller_payments.find_one({"upgrade_id":oid,"status":"pending_review"})
+    if not r:return await c.answer("Payment not found.",show_alert=True)
+    users.update_one({"telegram_id":r["telegram_id"]},{"$set":{"reseller":True,"last_service_purchase":now(),"reseller_since":now(),"updated_at":now()}},upsert=True)
+    reseller_payments.update_one({"_id":r["_id"]},{"$set":{"status":"approved","reviewed_by":c.from_user.id,"updated_at":now()}})
+    await c.bot.send_message(r["telegram_id"],"🎉 <b>Congratulations!</b>\n\nYour ₹800 reseller upgrade has been approved. You are now an active reseller and can access reseller prices and your wallet.",parse_mode="HTML")
+    await c.answer("Reseller approved.")
+
+@router.callback_query(F.data.startswith("reject_reseller:"))
+async def reject_reseller(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    oid=c.data.split(":",1)[1];r=reseller_payments.find_one({"upgrade_id":oid,"status":"pending_review"})
+    if not r:return await c.answer("Payment not found.",show_alert=True)
+    reseller_payments.update_one({"_id":r["_id"]},{"$set":{"status":"rejected","reviewed_by":c.from_user.id,"updated_at":now()}})
+    await c.bot.send_message(r["telegram_id"],"❌ Your reseller upgrade payment was rejected. Please contact support if you believe this is an error.")
+    await c.answer("Rejected.")
+
+@router.callback_query(F.data.startswith("approve_wallet:"))
+async def approve_wallet(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    oid=c.data.split(":",1)[1];r=reseller_payments.find_one({"topup_id":oid,"status":"pending_review"})
+    if not r:return await c.answer("Payment not found.",show_alert=True)
+    users.update_one({"telegram_id":r["telegram_id"]},{"$inc":{"balance":float(r["amount"])},"$set":{"updated_at":now()}})
+    wallet_transactions.insert_one({"telegram_id":r["telegram_id"],"type":"topup","amount":float(r["amount"]),"topup_id":oid,"created_at":now()})
+    reseller_payments.update_one({"_id":r["_id"]},{"$set":{"status":"approved","reviewed_by":c.from_user.id,"updated_at":now()}})
+    u=users.find_one({"telegram_id":r["telegram_id"]})
+    await c.bot.send_message(r["telegram_id"],f"💰 <b>Wallet credited</b>\n\nAdded: ₹{float(r['amount']):.2f}\nNew balance: ₹{float(u.get('balance',0)):.2f}",parse_mode="HTML")
+    await log_event(c.bot,"Funds added",f"👤 User: <code>{r['telegram_id']}</code>\n💰 Added: ₹{float(r['amount']):.2f}\n💳 Top-up: <code>{oid}</code>\n👮 Approved by: <code>{c.from_user.id}</code>")
+    await c.answer("Wallet credited.")
+
+@router.callback_query(F.data.startswith("reject_wallet:"))
+async def reject_wallet(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    oid=c.data.split(":",1)[1];r=reseller_payments.find_one({"topup_id":oid,"status":"pending_review"})
+    if not r:return await c.answer("Payment not found.",show_alert=True)
+    reseller_payments.update_one({"_id":r["_id"]},{"$set":{"status":"rejected","reviewed_by":c.from_user.id,"updated_at":now()}})
+    await c.bot.send_message(r["telegram_id"],"❌ Your wallet top-up was rejected.")
+    await c.answer("Rejected.")
+
+
+
+# ================= SUPPORT TICKETS =================
+
+@router.callback_query(F.data.startswith("ticket_reply:"))
+async def ticket_reply_start(c, state:FSMContext):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.", show_alert=True)
+    ticket_id=c.data.split(":",1)[1]
+    t=support_tickets.find_one({"ticket_id":ticket_id,"status":{"$in":["open","replied"]}})
+    if not t: return await c.answer("Ticket not found or already closed.", show_alert=True)
+    await state.set_state(TicketAdminReply.message)
+    await state.update_data(ticket_id=ticket_id)
+    await c.message.answer(f"💬 Send your reply for ticket <code>{ticket_id}</code>.",parse_mode="HTML")
+    await c.answer()
+
+@router.message(TicketAdminReply.message)
+async def ticket_admin_reply(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id):
+        await state.clear(); return
+    data=await state.get_data(); ticket_id=data.get("ticket_id")
+    t=support_tickets.find_one({"ticket_id":ticket_id})
+    if not t: await state.clear(); return await m.answer("Ticket not found.")
+    reply=(m.text or m.caption or "").strip()
+    if not reply: return await m.answer("Please send a text reply.")
+    support_tickets.update_one({"_id":t["_id"]},{"$set":{"status":"replied","admin_id":m.from_user.id,"admin_reply":reply,"updated_at":now()},
+                                              "$push":{"messages":{"from":"admin","admin_id":m.from_user.id,"text":reply,"created_at":now()}}})
+    await state.clear()
+    try:
+        await m.bot.send_message(t["telegram_id"],f"🎫 <b>Support Ticket {ticket_id}</b>\n\n💬 {escape(reply)}",parse_mode="HTML")
+    except Exception: pass
+    await m.answer("✅ Reply sent.")
+
+@router.callback_query(F.data.startswith("ticket_close:"))
+async def ticket_close(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    ticket_id=c.data.split(":",1)[1]
+    t=support_tickets.find_one({"ticket_id":ticket_id,"status":{"$ne":"closed"}})
+    if not t: return await c.answer("Ticket not found or already closed.",show_alert=True)
+    support_tickets.update_one({"_id":t["_id"]},{"$set":{"status":"closed","closed_by":c.from_user.id,"updated_at":now()}})
+    try:
+        await c.bot.send_message(t["telegram_id"],f"🎫 <b>Ticket {ticket_id} closed.</b>\n\nIf you need further help, create a new ticket.",parse_mode="HTML")
+    except Exception: pass
+    try: await c.message.edit_reply_markup(reply_markup=None)
+    except Exception: pass
+    await c.answer("Ticket closed.")
+
+@router.message(Command("tickets"))
+async def tickets_cmd(m:Message):
+    if not is_admin(m.from_user.id): return await deny(m)
+    rows=list(support_tickets.find({"status":{"$ne":"closed"}}).sort("created_at",-1).limit(30))
+    if not rows: return await m.answer("No open tickets.")
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    for t in rows:
+        markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💬 Reply",callback_data=f"ticket_reply:{t['ticket_id']}",style="primary"),
+             InlineKeyboardButton(text="🔴 Close",callback_data=f"ticket_close:{t['ticket_id']}",style="danger")]
+        ])
+        await m.answer(
+            f"🎫 <b>{t['ticket_id']}</b>\nUser: <code>{t['telegram_id']}</code>\n"
+            f"@{t.get('username') or '-'}\nStatus: {t.get('status','open')}\n\n{escape(t.get('message',''))}",
+            parse_mode="HTML",reply_markup=markup)
+
+# ================= POWER ADMIN =================
+@router.message(Command("poweradmin", "power_admin", "poweradminpanel"))
+async def power_admin(m: Message, state:FSMContext=None, admin_id=None):
+    if not is_admin(admin_id if admin_id is not None else m.from_user.id):
+        return await deny(m)
+    if state:
+        await state.clear()
+    s=dashboard_snapshot(users,orders,payments,products,coupons,settings)
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Analytics",callback_data="pa:analytics"),
+         InlineKeyboardButton(text="💳 Payments",callback_data="pa:payments")],
+        [InlineKeyboardButton(text="🧾 Orders",callback_data="pa:orders"),
+         InlineKeyboardButton(text="👥 Users",callback_data="pa:users")],
+        [InlineKeyboardButton(text="💎 Resellers",callback_data="pa:resellers"),
+         InlineKeyboardButton(text="🎟️ Coupons",callback_data="pa:coupons")],
+        [InlineKeyboardButton(text="🛍️ Products",callback_data="pa:products"),
+         InlineKeyboardButton(text="🎲 Ludo Spin",callback_data="pa:ludo")],
+        [InlineKeyboardButton(text="⚙️ Settings",callback_data="pa:settings")],
+        [InlineKeyboardButton(text="🔌 API Setup",callback_data="pa:api")],
+        [InlineKeyboardButton(text="📢 Broadcast",callback_data="pa:broadcast"),
+         InlineKeyboardButton(text="🔄 Refresh",callback_data="pa:refresh")]
+    ])
+    await m.answer(
+        "🛡️ <b>HAPPY KEY BOT — POWER ADMIN</b>\n\n"
+        f"👥 Users: <b>{s['users']}</b>\n"
+        f"💎 Active Resellers: <b>{s['active_resellers']}</b>\n"
+        f"🛍️ Products: <b>{s['products']}</b>\n"
+        f"🧾 Orders: <b>{s['orders']}</b>\n"
+        f"✅ Completed: <b>{s['completed']}</b>\n"
+        f"⏳ Pending: <b>{s['pending']}</b>\n"
+        f"💰 Revenue: <b>₹{s['revenue']:.2f}</b>\n"
+        f"📅 Today: <b>₹{s['today_revenue']:.2f}</b>\n"
+        f"🎟️ Coupons: <b>{s['coupons']}</b>\n\n"
+        "Select a management section:",
+        reply_markup=kb,parse_mode="HTML"
+    )
+
+@router.callback_query(F.data=="pa:refresh")
+async def pa_refresh(c: CallbackQuery):
+    if not is_admin(c.from_user.id): return await c.answer("Not allowed",show_alert=True)
+    await c.message.delete()
+    await power_admin(c.message, admin_id=c.from_user.id)
+    await c.answer("Dashboard refreshed")
+
+@router.callback_query(F.data=="pa:analytics")
+async def pa_analytics(c: CallbackQuery):
+    if not is_admin(c.from_user.id): return await c.answer("Not allowed",show_alert=True)
+    s=dashboard_snapshot(users,orders,payments,products,coupons,settings)
+    rows=top_products(orders,10)
+    msg=["📊 <b>SALES ANALYTICS</b>","",f"💰 Revenue: ₹{s['revenue']:.2f}",
+         f"📅 Today: ₹{s['today_revenue']:.2f}",f"✅ Completed: {s['completed']}","",
+         "<b>TOP PRODUCTS</b>"]
+    msg += [f"{i}. {r['name']} — {r['orders']} orders — ₹{r['revenue']:.2f}"
+            for i,r in enumerate(rows,1)] or ["No completed sales yet."]
+    await c.message.edit_text("\n".join(msg),reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Power Admin",callback_data="pa:refresh")]
+    ]),parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data.startswith("ludo_set:"))
+async def ludo_set_start(c: CallbackQuery, state: FSMContext):
+    if not is_admin(c.from_user.id):
+        return await c.answer("Not allowed", show_alert=True)
+    number = int(c.data.split(":", 1)[1])
+    await state.update_data(ludo_number=number)
+    await state.set_state(LudoReward.reward)
+    await c.message.answer(f"🎲 Send the new prize amount (INR) for number <b>{number}</b>. Send 0 to disable the reward.", parse_mode="HTML")
+    await c.answer()
+
+@router.message(LudoReward.reward)
+async def ludo_reward_save(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+    try:
+        reward = float((m.text or "").strip())
+        if reward < 0:
+            raise ValueError
+    except Exception:
+        return await m.answer("Enter a valid amount ₹0 or greater. Decimals are allowed.")
+    data = await state.get_data()
+    number = int(data.get("ludo_number", 0))
+    if number not in range(1, 7):
+        await state.clear()
+        return await m.answer("Invalid Ludo number.")
+    rewards = get_setting("ludo_prizes_inr", {str(i): 0 for i in range(1, 7)})
+    if not isinstance(rewards, dict):
+        rewards = {str(i): 0 for i in range(1, 7)}
+    rewards[str(number)] = reward
+    set_setting("ludo_prizes_inr", rewards)
+    await state.clear()
+    await m.answer(f"✅ Number {number} prize updated to ₹{reward:.2f}.\n\nOpen /poweradmin → 🎲 Ludo Spin to manage the other numbers.")
+
+@router.callback_query(F.data.startswith("pa:"))
+async def pa_sections(c: CallbackQuery):
+    if not is_admin(c.from_user.id): return await c.answer("Not allowed",show_alert=True)
+    key=c.data.split(":",1)[1]
+    if key == "payments":
+        rows=list(payments.find({"status":"pending_review"}).sort("created_at",-1).limit(30))
+        reseller_rows=list(reseller_payments.find({"status":"pending_review"}).sort("created_at",-1).limit(30))
+        total=len(rows)+len(reseller_rows)
+        try:
+            await c.message.edit_text(
+                f"💳 <b>PAYMENT CENTER</b>\n\nPending manual reviews: <b>{total}</b>\n\n"
+                "Payment screenshots are shown below with Approve/Reject controls.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Power Admin",callback_data="pa:refresh")]]),
+                parse_mode="HTML")
+        except Exception:
+            pass
+        for p in rows:
+            cap=(f"🟡 <b>BINANCE / MANUAL PAYMENT</b>\n\n"
+                 f"Order: <code>{p.get('order_id','-')}</code>\n"
+                 f"User: <code>{orders.find_one({'order_id':p.get('order_id')}) .get('telegram_id','-') if orders.find_one({'order_id':p.get('order_id')}) else '-'}</code>\n"
+                 f"Amount: ₹{float(p.get('amount',0)):.2f}\n"
+                 f"Method: {p.get('payment_method','manual')}\n"
+                 f"Binance ID: <code>{p.get('binance_id','-')}</code>")
+            markup=review(p['order_id'])
+            if p.get('photo_id'):
+                await c.bot.send_photo(c.from_user.id,p['photo_id'],caption=cap,parse_mode="HTML",reply_markup=markup)
+            else:
+                await c.bot.send_message(c.from_user.id,cap,parse_mode="HTML",reply_markup=markup)
+        for r in reseller_rows:
+            kind=r.get('kind','topup')
+            identifier=r.get('upgrade_id') or r.get('topup_id')
+            cap=(f"🟡 <b>BINANCE / WALLET PAYMENT</b>\n\n"
+                 f"Type: {kind.upper()}\nUser: <code>{r.get('telegram_id','-')}</code>\n"
+                 f"Amount: ₹{float(r.get('amount',0)):.2f}\n"
+                 f"Method: {r.get('payment_method','manual')}\n"
+                 f"Binance ID: <code>{r.get('binance_id','-')}</code>\n"
+                 f"ID: <code>{identifier}</code>")
+            markup=review(identifier,"reseller" if kind=="upgrade" else "wallet")
+            if r.get('photo_id'):
+                await c.bot.send_photo(c.from_user.id,r['photo_id'],caption=cap,parse_mode="HTML",reply_markup=markup)
+            else:
+                await c.bot.send_message(c.from_user.id,cap,parse_mode="HTML",reply_markup=markup)
+        await c.answer("Payment center opened")
+        return
+    if key == "ludo":
+        rewards = get_setting("ludo_prizes_inr", {str(i): 0 for i in range(1, 7)})
+        if not isinstance(rewards, dict):
+            rewards = {str(i): 0 for i in range(1, 7)}
+        text = "🎲 <b>LUDO SPIN PRIZES</b>\n\n" + "\n".join(
+            f"{i}️⃣ → <b>₹{float(rewards.get(str(i), 0) or 0):.2f}</b>" for i in range(1, 7)
+        ) + "\n\nChoose a number to change its prize.\nThe prize is credited directly to the user's wallet balance."
+        kb = [[InlineKeyboardButton(text=f"{i}️⃣ Set prize", callback_data=f"ludo_set:{i}")] for i in range(1, 7)]
+        kb.append([InlineKeyboardButton(text="🔙 Power Admin", callback_data="pa:refresh")])
+        await c.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+        await c.answer()
+        return
+
+    names={"payments":"💳 PAYMENT CENTER","orders":"🧾 ORDER CENTER","users":"👥 USER CENTER",
+           "resellers":"💎 RESELLER CENTER","coupons":"🎟️ COUPON CENTER",
+           "products":"🛍️ PRODUCT CENTER","settings":"⚙️ STORE SETTINGS",
+           "api":"🔌 RESELLER API CENTER","broadcast":"📢 BROADCAST CENTER"}
+    if key in names:
+        body = (
+            "API controls:\n"
+            "/setadityakey\n/setadityabase URL\n/setapi on|off\n/syncapi\n"
+            "/adityabalance\n/setprofit 20\n/apiprices\n/setapiprice PLAN_ID PRICE\n"
+            "/clearapiprice PLAN_ID\n\n"
+            "/fam_setup\n/setfamkey API_KEY\n/setfambase URL\n/setfamwebhook URL\n/setfamapi on|off\n/fampaystatus"
+            if key == "api" else
+            "Management controls are available from the existing admin commands. "
+            "This panel provides a central navigation point."
+        )
+        await c.message.edit_text(
+            f"<b>{names[key]}</b>\n\n{body}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Power Admin",callback_data="pa:refresh")]
+            ]),parse_mode="HTML")
+    await c.answer()
+
+
+# ---------- Power UI/content and runtime admin management ----------
+
+def _content_home_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🏠 Main Menu Buttons", callback_data="ui_buttons")],
+        [InlineKeyboardButton(text="📄 Page Descriptions", callback_data="ui_pages")],
+        [InlineKeyboardButton(text="📦 Product Content", callback_data="ui_products")],
+        [InlineKeyboardButton(text="📂 Category Emojis", callback_data="ui_categories")],
+        [InlineKeyboardButton(text="📋 Plan Content", callback_data="ui_plans")],
+        [InlineKeyboardButton(text="⬅️ Admin Home", callback_data="admin_home")],
+    ])
+
+@router.callback_query(F.data=="ui_categories")
+async def ui_categories(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.", show_alert=True)
+    explicit=get_setting("categories",[])
+    used=[x for x in products.distinct("category") if x]
+    names=sorted(set((explicit if isinstance(explicit,list) else [])+used))
+    kb=[[InlineKeyboardButton(text=str(name), callback_data=f"ui_category:{name}")] for name in names]
+    kb.append([InlineKeyboardButton(text="⬅️ Content Center",callback_data="adm_content")])
+    await c.message.edit_text("📂 <b>CATEGORY EMOJIS</b>\n\nSelect a category to add or change its emoji.", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data.startswith("ui_category:"))
+async def ui_category(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.", show_alert=True)
+    name=c.data.split(":",1)[1]
+    icons=get_setting("category_icons",{})
+    icon=icons.get(name,{}) if isinstance(icons,dict) else {}
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="😀 Unicode Emoji",callback_data=f"category_edit:emoji:{name}")],
+        [InlineKeyboardButton(text="✨ Custom Emoji ID",callback_data=f"category_edit:custom:{name}")],
+        [InlineKeyboardButton(text="♻️ Reset Emoji",callback_data=f"category_edit:reset:{name}")],
+        [InlineKeyboardButton(text="⬅️ Categories",callback_data="ui_categories")],
+    ])
+    await c.message.edit_text(f"📂 <b>{escape(name)}</b>\n\nEmoji: {escape(str(icon.get('emoji') or 'None'))}\nCustom Emoji ID: <code>{escape(str(icon.get('custom_emoji_id') or 'None'))}</code>", reply_markup=kb, parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data.startswith("category_edit:"))
+async def category_edit_start(c,state:FSMContext):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.", show_alert=True)
+    _,field,name=c.data.split(":",2)
+    icons=get_setting("category_icons",{})
+    if not isinstance(icons,dict): icons={}
+    if field=="reset":
+        icons.pop(name,None)
+        settings.update_one({"key":"category_icons"},{"$set":{"value":icons,"updated_at":now()}},upsert=True)
+        return await c.answer("Category emoji reset.",show_alert=True)
+    await state.update_data(category_name=name,category_icon_field=field)
+    await state.set_state(CategoryEdit.value)
+    await c.message.answer("Send one Unicode emoji, or 0 for none." if field=="emoji" else "Send the Telegram custom emoji ID, or 0 for none.")
+    await c.answer()
+
+@router.message(CategoryEdit.value)
+async def category_edit_save(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    data=await state.get_data(); name=data.get("category_name"); field=data.get("category_icon_field")
+    value=(m.text or "").strip()
+    if not name or field not in {"emoji","custom"}: await state.clear(); return await m.answer("Invalid category edit session.")
+    icons=get_setting("category_icons",{})
+    if not isinstance(icons,dict): icons={}
+    icon=icons.get(name,{}) if isinstance(icons.get(name,{}),dict) else {}
+    icon["emoji" if field=="emoji" else "custom_emoji_id"]="" if value=="0" else value
+    icons[name]=icon
+    settings.update_one({"key":"category_icons"},{"$set":{"value":icons,"updated_at":now()}},upsert=True)
+    await state.clear(); await m.answer(f"✅ Category emoji updated for <b>{escape(name)}</b>.",parse_mode="HTML")
+
+def _ui_edit_kb(kind, key):
+    rows=[
+        [InlineKeyboardButton(text="✏️ Change Label/Title", callback_data=f"ui_edit:{kind}:{key}:label")],
+        [InlineKeyboardButton(text="😀 Change Emoji", callback_data=f"ui_edit:{kind}:{key}:emoji")],
+        [InlineKeyboardButton(text="✨ Custom Emoji ID", callback_data=f"ui_edit:{kind}:{key}:custom")],
+        [InlineKeyboardButton(text="📝 Change Description", callback_data=f"ui_edit:{kind}:{key}:desc")],
+        [InlineKeyboardButton(text="🎞 Description Animated Emoji", callback_data=f"ui_edit:{kind}:{key}:desc_custom")],
+    ]
+    if kind == "page":
+        rows.insert(1,[InlineKeyboardButton(text="🎞 Paste Formatted Animated Title", callback_data=f"ui_edit:{kind}:{key}:rich_title")])
+        rows.insert(5,[InlineKeyboardButton(text="🎨 Paste Formatted Description", callback_data=f"ui_edit:{kind}:{key}:rich_desc")])
+    rows.extend([
+        [InlineKeyboardButton(text="♻️ Reset", callback_data=f"ui_reset:{kind}:{key}")],
+        [InlineKeyboardButton(text="⬅️ Back", callback_data=f"ui_back:{kind}")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+@router.callback_query(F.data=="adm_feature_content")
+async def adm_feature_content(c):
+    if not is_admin(c.from_user.id):
+        return await c.answer("Admin only", show_alert=True)
+    rows = [
+        [InlineKeyboardButton(text="💰 Add Fund Page", callback_data="ui_item:page:addfund")],
+        [InlineKeyboardButton(text="🟡 Pay With Binance Page", callback_data="ui_item:page:binance")],
+        [InlineKeyboardButton(text="📸 Binance Screenshot Page", callback_data="ui_item:page:binance_upload")],
+        [InlineKeyboardButton(text="🎲 Ludo Spin Page", callback_data="ui_item:page:ludo_spin")],
+        [InlineKeyboardButton(text="⏳ Ludo Cooldown Page", callback_data="ui_item:page:ludo_denied")],
+        [InlineKeyboardButton(text="🎁 Ludo Result Page", callback_data="ui_item:page:ludo_result")],
+        [InlineKeyboardButton(text="🎫 Support Ticket Page", callback_data="ui_item:page:support_ticket")],
+        [InlineKeyboardButton(text="💳 Pay With UPI Button", callback_data="ui_item:button:addfund_upi")],
+        [InlineKeyboardButton(text="🟡 Pay With Binance Button", callback_data="ui_item:button:addfund_binance")],
+        [InlineKeyboardButton(text="📸 Payment Screenshot Button", callback_data="ui_item:button:binance_upload")],
+        [InlineKeyboardButton(text="🎲 Ludo Spin Button", callback_data="ui_item:button:ludo_spin")],
+        [InlineKeyboardButton(text="🎫 Create Ticket Button", callback_data="ui_item:button:create_ticket")],
+        [InlineKeyboardButton(text="⚙️ Binance Payment Settings", callback_data="adm_binance_settings")],
+        [InlineKeyboardButton(text="⬅️ Admin Home", callback_data="admin_home")],
+    ]
+    await c.message.edit_text(
+        "✨ <b>NEW FEATURE CONTENT</b>\n\n"
+        "These are the V8/V9 features that can now be customized directly from the admin panel.\n\n"
+        "Edit the title, description, Unicode emoji, or Telegram custom emoji ID for pages. "
+        "Edit the label and emoji/custom emoji for buttons.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data=="adm_binance_settings")
+async def adm_binance_settings(c):
+    if not is_admin(c.from_user.id):
+        return await c.answer("Admin only", show_alert=True)
+    binance_id = str(get_setting("binance_id", "997428786") or "")
+    rate = float(get_setting("binance_rate_inr", 90) or 90)
+    text = (
+        "⚙️ <b>BINANCE PAYMENT SETTINGS</b>\n\n"
+        f"Binance ID: <code>{escape(binance_id) or 'Not set'}</code>\n"
+        f"Exchange rate: <b>₹{rate:.2f} / USDT</b>\n\n"
+        "These values are used by both Binance order payments and Add Fund → Binance.\n"
+        "You can change them here without editing the source code."
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🆔 Change Binance ID", callback_data="binset:id")],
+        [InlineKeyboardButton(text="💱 Change USDT Rate", callback_data="binset:rate")],
+        [InlineKeyboardButton(text="⬅️ New Feature Content", callback_data="adm_feature_content")],
+    ])
+    await c.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data.startswith("binset:"))
+async def binset_start(c: CallbackQuery, state: FSMContext):
+    if not is_admin(c.from_user.id):
+        return await c.answer("Admin only", show_alert=True)
+    field = c.data.split(":", 1)[1]
+    await state.update_data(binance_setting_field=field)
+    await state.set_state(BinanceSettings.value)
+    prompt = (
+        "🆔 Send the new Binance ID." if field == "id"
+        else "💱 Send the new INR value for 1 USDT. Example: 90"
+    )
+    await c.message.answer("✏️ " + prompt)
+    await c.answer()
+
+@router.message(BinanceSettings.value)
+async def binset_save(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id):
+        return await deny(m)
+    data = await state.get_data()
+    field = data.get("binance_setting_field")
+    value = (m.text or "").strip()
+    if field == "id":
+        if not value or len(value) > 100:
+            return await m.answer("Enter a valid Binance ID.")
+        set_setting("binance_id", value)
+        msg = "✅ Binance ID updated."
+    elif field == "rate":
+        try:
+            rate = float(value)
+            if rate <= 0 or rate > 100000:
+                raise ValueError
+        except ValueError:
+            return await m.answer("Enter a valid positive INR rate, for example 90.")
+        set_setting("binance_rate_inr", rate)
+        msg = f"✅ Binance rate updated to ₹{rate:.2f} per USDT."
+    else:
+        await state.clear()
+        return await m.answer("❌ Invalid Binance setting.")
+    await state.clear()
+    await m.answer(msg + "\n\nOpen /admin → ✨ New Feature Content → ⚙️ Binance Payment Settings to verify.")
+
+@router.callback_query(F.data=="adm_content")
+async def adm_content(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.", show_alert=True)
+    await c.message.edit_text(
+        "🎨 <b>BOT CONTENT & UI CENTER</b>\n\n"
+        "Everything below is stored in MongoDB and can be changed without editing Python.\n\n"
+        "• Main menu and feature button labels + emoji + custom emoji IDs\n"
+        "• All page titles and descriptions, including newer V8 pages\n"
+        "• Add Fund / UPI / Binance / screenshot / Back controls\n"
+        "• Ludo Spin, cooldown, result and support-ticket content\n"
+        "• Product descriptions + emoji + custom emoji IDs\n"
+        "• Plan emoji + custom emoji IDs + descriptions\n\n"
+        "Choose what you want to manage:",
+        reply_markup=_content_home_kb(), parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data=="ui_buttons")
+async def ui_buttons(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.", show_alert=True)
+    keys=["shop","orders","profile","addfund","ludo_spin","referral","reseller","howto","support",
+          "wallet","addbalance","wallethistory","allfiles","back_home","back_shop","back_services",
+          "back_payment","pay_upi","pay_binance","coupon","pay_balance","open_payment","check_payment",
+          "cancel_payment","watch_tutorial","contact_admin","share_referral","join_channel","verify_channel",
+          "reseller_upgrade_pay","addfund_upi","addfund_binance","addfund_other","binance_upload","telegram_support",
+          "whatsapp_support","create_ticket"]
+    rows=[]
+    for key in keys:
+        rows.append([InlineKeyboardButton(text=button_text(key), callback_data=f"ui_item:button:{key}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Content Center", callback_data="adm_content")])
+    await c.message.edit_text("🎛️ <b>BUTTONS</b>\n\nSelect any button to customize it.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data=="ui_pages")
+async def ui_pages(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.", show_alert=True)
+    keys=["home","shop","categories","orders","profile","addfund","payment","binance","binance_upload",
+          "ludo_spin","ludo_denied","ludo_result","support","support_ticket","referral","wallet","wallethistory",
+          "reseller","howto"]
+    rows=[[InlineKeyboardButton(text=page(k).get("title",k), callback_data=f"ui_item:page:{k}")] for k in keys]
+    rows.append([InlineKeyboardButton(text="⬅️ Content Center", callback_data="adm_content")])
+    await c.message.edit_text("📄 <b>PAGE CONTENT</b>\n\nSelect a page to edit its title and description.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data.startswith("ui_item:"))
+async def ui_item(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.", show_alert=True)
+    _,kind,key=c.data.split(":",2)
+    if kind=="button":
+        b=button(key)
+        text=(f"🎛️ <b>{button_text(key)}</b>\n\n"
+              f"Label: <code>{b.get('label','')}</code>\n"
+              f"Emoji: <code>{b.get('emoji','')}</code>\n"
+              f"Custom Emoji ID: <code>{b.get('custom_emoji_id') or 'Not set'}</code>")
+    else:
+        p=page(key)
+        text=(f"📄 <b>{p.get('title',key)}</b>\n\n"
+              f"<b>Description:</b>\n{p.get('description','')[:2500]}")
+    await c.message.edit_text(text,reply_markup=_ui_edit_kb(kind,key),parse_mode="HTML"); await c.answer()
+
+@router.callback_query(F.data.startswith("ui_edit:"))
+async def ui_edit_start(c:CallbackQuery,state:FSMContext):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    _,kind,key,field=c.data.split(":",3)
+    await state.update_data(kind=kind,key=key,field=field)
+    await state.set_state(UIEdit.value)
+    prompts={
+        "label":"Send the new button label/title. Do not include the emoji.",
+        "emoji":"Send one Unicode emoji, or send 0 for none.",
+        "custom":"Send the Telegram custom emoji ID, or 0 for none.",
+        "desc":"Send the new description. HTML supported for normal formatting.",
+        "desc_custom":"Send CUSTOM_EMOJI_ID|EMOJI\nExample: 5312361253610475399|🛒",
+        "rich_title":"Send or paste the complete formatted title exactly as it should appear. Animated emojis and Telegram formatting will be preserved.",
+        "rich_desc":"Send or paste the complete formatted description exactly as it should appear. Line breaks, formatting, links and animated emojis will be preserved.",
+    }
+    await c.message.answer("✏️ "+prompts[field])
+    await c.answer()
+
+@router.message(UIEdit.value)
+async def ui_edit_save(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id): return await deny(m)
+    d=await state.get_data()
+    value=(m.text or "").strip()
+    field=d["field"]
+    if d.get("product_id"):
+        val="" if value=="0" and field in ("emoji","custom") else value
+        dbfield={"desc":"description","emoji":"emoji","custom":"custom_emoji_id"}[field]
+        products.update_one({"_id":ObjectId(d["product_id"])},{"$set":{dbfield:val,"updated_at":now()}})
+        await state.clear(); return await m.answer("✅ Product updated.")
+    if d.get("plan_id"):
+        val="" if value=="0" and field in ("emoji","custom") else value
+        dbfield={"desc":"description","emoji":"emoji","custom":"custom_emoji_id"}[field]
+        plans.update_one({"_id":ObjectId(d["plan_id"])},{"$set":{dbfield:val,"updated_at":now()}})
+        await state.clear(); return await m.answer("✅ Plan updated.")
+    kind=d["kind"]; key=d["key"]
+    if field in ("rich_title","rich_desc"):
+        if kind != "page":
+            await state.clear()
+            return await m.answer("❌ Formatted paste is available only for pages.")
+        rich_value=(m.html_text or m.text or "").strip()
+        if not rich_value:
+            return await m.answer("Send a non-empty formatted message.")
+        if len(rich_value)>12000:
+            return await m.answer("The formatted content is too long. Please shorten it.")
+        if field=="rich_title":
+            set_page(key,title=rich_value,raw_title_html=True,emoji="",custom_emoji_id="")
+        else:
+            set_page(key,description=rich_value)
+        await state.clear()
+        return await m.answer("✅ Saved exactly with Telegram formatting and animated emojis.",parse_mode="HTML")
+    if field in ("emoji","custom") and value=="0": value=""
+    if field=="label":
+        target={"title":value,"raw_title_html":False} if kind=="page" else {"label":value}
+    elif field=="emoji":
+        target={"emoji":value[:20]}
+    elif field=="custom":
+        # Admin can paste a Telegram custom emoji directly; aiogram exposes its
+        # numeric ID through the message entity. Numeric IDs are still accepted.
+        custom_id = value
+        if value and value != "0":
+            for entity in (m.entities or []):
+                if getattr(entity, "type", None) == "custom_emoji" and getattr(entity, "custom_emoji_id", None):
+                    custom_id = str(entity.custom_emoji_id)
+                    break
+        target={"custom_emoji_id":("" if value=="0" else custom_id)}
+    elif field=="desc_custom":
+        if kind != "page":
+            await state.clear()
+            return await m.answer("❌ Animated description emoji is only for pages.")
+
+        parts = [x.strip() for x in value.split("|", 2)]
+        if len(parts) != 3:
+            await state.clear()
+            return await m.answer("❌ Send: OLD_EMOJI|CUSTOM_EMOJI_ID|CUSTOM_EMOJI")
+
+        old_emoji, emoji_id, custom_fallback = parts
+
+        import re
+        match = re.search(r"\d{10,}", emoji_id)
+        if not old_emoji or not match or not custom_fallback:
+            await state.clear()
+            return await m.answer("❌ Invalid format. Example: 💎|5312361253610475399|🛒")
+
+        emoji_id = match.group(0)
+        current_page = page(key)
+        desc = current_page.get("description", "")
+
+        new_emoji = f"<tg-emoji emoji-id='{emoji_id}'>{custom_fallback}</tg-emoji>"
+
+        existing_tag = re.compile(
+            r"<tg-emoji\s+emoji-id=['\"]\d+['\"]>"
+            + re.escape(old_emoji)
+            + r"</tg-emoji>"
+        )
+
+        if existing_tag.search(desc):
+            desc = existing_tag.sub(new_emoji, desc, count=1)
+        elif old_emoji in desc:
+            desc = desc.replace(old_emoji, new_emoji, 1)
+        else:
+            await state.clear()
+            return await m.answer(f"❌ Emoji {old_emoji} not found in this description.")
+
+        target={"description":desc}
+    else:
+        target={"description":value}
+    if kind=="button": set_button(key,**target)
+    else: set_page(key,**target)
+    await state.clear()
+    await m.answer("✅ Saved. Open the Content Center again to verify the change.")
+
+@router.callback_query(F.data.startswith("ui_reset:"))
+async def ui_reset(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    _,kind,key=c.data.split(":",2)
+    if kind=="button": reset_button(key)
+    else: reset_page(key)
+    await c.answer("♻️ Reset to default.",show_alert=True)
+
+@router.callback_query(F.data=="ui_products")
+async def ui_products(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    rows=list(products.find({},{"name":1,"emoji":1,"custom_emoji_id":1,"active":1}).sort("created_at",-1).limit(100))
+    kb=[[InlineKeyboardButton(text=f"{'🟢' if p.get('active') else '🔴'} {p.get('name','Product')}", callback_data=f"ui_product:{p['_id']}")] for p in rows]
+    kb.append([InlineKeyboardButton(text="⬅️ Content Center",callback_data="adm_content")])
+    await c.message.edit_text("📦 <b>PRODUCT CONTENT</b>\n\nSelect a product to edit description and icon.",reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),parse_mode="HTML")
+    await c.answer()
+
+@router.callback_query(F.data.startswith("ui_product:"))
+async def ui_product(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    pid=c.data.split(":",1)[1]
+    try:p=products.find_one({"_id":ObjectId(pid)})
+    except:p=None
+    if not p:return await c.answer("Product not found.",show_alert=True)
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Description",callback_data=f"prod_edit:{pid}:desc")],
+        [InlineKeyboardButton(text="😀 Unicode Emoji",callback_data=f"prod_edit:{pid}:emoji")],
+        [InlineKeyboardButton(text="✨ Custom Emoji ID",callback_data=f"prod_edit:{pid}:custom")],
+        [InlineKeyboardButton(text="📂 Category",callback_data=f"prod_category:{pid}")],
+        [InlineKeyboardButton(text="♻️ Reset Icon",callback_data=f"prod_reset:{pid}")],
+        [InlineKeyboardButton(text="⬅️ Products",callback_data="ui_products")],
+    ])
+    await c.message.edit_text(
+        f"📦 <b>{p.get('name','Product')}</b>\n\n"
+        f"Description: {p.get('description') or 'Not set'}\n"
+        f"Emoji: {p.get('emoji') or 'None'}\n"
+        f"Custom Emoji ID: {p.get('custom_emoji_id') or 'None'}",
+        reply_markup=kb,parse_mode="HTML"); await c.answer()
+
+@router.callback_query(F.data.startswith("prod_category:"))
+async def prod_category_start(c: CallbackQuery, state: FSMContext):
+    if not is_admin(c.from_user.id):
+        return await c.answer("Admin only.", show_alert=True)
+    pid = c.data.split(":", 1)[1]
+    try:
+        product = products.find_one({"_id": ObjectId(pid)})
+    except Exception:
+        product = None
+    if not product:
+        return await c.answer("Product not found.", show_alert=True)
+    cats = get_setting("categories", [])
+    listing = "\n".join(f"• {x}" for x in cats) if isinstance(cats, list) and cats else "No categories yet."
+    await state.update_data(product_id=pid, field="category")
+    await state.set_state(EditProduct.value)
+    await c.message.answer(
+        f"📂 <b>Category for {escape(str(product.get('name','Product')))}</b>\n\n"
+        f"Existing categories:\n{listing}\n\nSend an existing category or a new category name.",
+        parse_mode="HTML"
+    )
+    await c.answer()
+
+@router.callback_query(F.data.startswith("prod_edit:"))
+async def prod_edit_start(c,state:FSMContext):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    _,pid,field=c.data.split(":")
+    await state.update_data(product_id=pid,field=field); await state.set_state(UIEdit.value)
+    prompt={"desc":"Send the new product description.","emoji":"Send one Unicode emoji, or 0 for none.","custom":"Send the custom emoji ID, or 0 for none."}[field]
+    await c.message.answer("✏️ "+prompt); await c.answer()
+
+@router.callback_query(F.data.startswith("prod_reset:"))
+async def prod_reset(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    try: products.update_one({"_id":ObjectId(c.data.split(":",1)[1])},{"$unset":{"emoji":"","custom_emoji_id":""},"$set":{"updated_at":now()}})
+    except Exception: pass
+    await c.answer("♻️ Product icon reset.",show_alert=True)
+
+@router.callback_query(F.data=="ui_plans")
+async def ui_plans(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    rows=list(plans.find({},{"duration":1,"product_id":1,"emoji":1,"custom_emoji_id":1}).sort("created_at",-1).limit(150))
+    kb=[]
+    for p in rows:
+        prod=products.find_one({"_id":p.get("product_id")},{"name":1}) or {}
+        kb.append([InlineKeyboardButton(text=f"{p.get('emoji','')} {prod.get('name','Plan')} • {p.get('duration','-')}".strip(),callback_data=f"ui_plan:{p['_id']}")])
+    kb.append([InlineKeyboardButton(text="⬅️ Content Center",callback_data="adm_content")])
+    await c.message.edit_text("📋 <b>PLAN CONTENT</b>\n\nSelect a plan to customize its emoji, custom emoji ID or description.",reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),parse_mode="HTML"); await c.answer()
+
+@router.callback_query(F.data.startswith("ui_plan:"))
+async def ui_plan(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    try:p=plans.find_one({"_id":ObjectId(c.data.split(":",1)[1])})
+    except:p=None
+    if not p:return await c.answer("Plan not found.",show_alert=True)
+    pid=str(p["_id"])
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Description",callback_data=f"plan_edit:{pid}:desc")],
+        [InlineKeyboardButton(text="😀 Unicode Emoji",callback_data=f"plan_edit:{pid}:emoji")],
+        [InlineKeyboardButton(text="✨ Custom Emoji ID",callback_data=f"plan_edit:{pid}:custom")],
+        [InlineKeyboardButton(text="♻️ Reset Icon",callback_data=f"plan_reset:{pid}")],
+        [InlineKeyboardButton(text="⬅️ Plans",callback_data="ui_plans")],
+    ])
+    await c.message.edit_text(
+        f"📋 <b>{p.get('duration','Plan')}</b>\\n\\n"
+        f"Description: {p.get('description') or 'Not set'}\\n"
+        f"Emoji: {p.get('emoji') or 'None'}\\n"
+        f"Custom Emoji ID: {p.get('custom_emoji_id') or 'None'}",
+        reply_markup=kb,parse_mode="HTML"); await c.answer()
+
+@router.callback_query(F.data.startswith("plan_edit:"))
+async def plan_edit_start(c,state:FSMContext):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    _,pid,field=c.data.split(":")
+    await state.update_data(plan_id=pid,field=field); await state.set_state(UIEdit.value)
+    prompt={"desc":"Send the new plan description.","emoji":"Send one Unicode emoji, or 0 for none.","custom":"Send the custom emoji ID, or 0 for none."}[field]
+    await c.message.answer("✏️ "+prompt); await c.answer()
+
+
+@router.callback_query(F.data=="adm_admins")
+async def adm_admins(c):
+    if not is_admin(c.from_user.id): return await c.answer("Admin only.",show_alert=True)
+    static=sorted(ADMIN_IDS); runtime=sorted(dynamic_admin_ids())
+    text=("👑 <b>ADMIN MANAGEMENT</b>\\n\\n"
+          f"Permanent admins: {', '.join(map(str,static)) or 'None'}\\n"
+          f"Added from panel: {', '.join(map(str,runtime)) or 'None'}\\n\\n"
+          "Permanent admins cannot be removed here.")
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Add Admin",callback_data="admin_add")],
+        [InlineKeyboardButton(text="➖ Remove Admin",callback_data="admin_remove")],
+        [InlineKeyboardButton(text="⬅️ Admin Home",callback_data="admin_home")],
+    ])
+    await c.message.edit_text(text,reply_markup=kb,parse_mode="HTML"); await c.answer()
+
+@router.callback_query(F.data=="admin_add")
+async def admin_add_start(c,state:FSMContext):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await state.set_state(AdminManage.value); await state.update_data(action="add")
+    await c.message.answer("👤 Send the Telegram numeric user ID to add as admin."); await c.answer()
+
+@router.callback_query(F.data=="admin_remove")
+async def admin_remove_start(c,state:FSMContext):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await state.set_state(AdminManage.value); await state.update_data(action="remove")
+    await c.message.answer("👤 Send the Telegram numeric user ID to remove."); await c.answer()
+
+@router.message(AdminManage.value)
+async def admin_manage_save(m:Message,state:FSMContext):
+    if not is_admin(m.from_user.id):return await deny(m)
+    try:uid=int((m.text or "").strip())
+    except:return await m.answer("Enter a numeric Telegram user ID.")
+    d=await state.get_data()
+    if d.get("action")=="add":
+        add_admin(uid); msg=f"✅ Admin <code>{uid}</code> added."
+    else:
+        if uid in ADMIN_IDS: return await m.answer("Permanent CONFIG.py admins cannot be removed from the panel.")
+        remove_admin(uid); msg=f"✅ Admin <code>{uid}</code> removed."
+    await state.clear(); await m.answer(msg,parse_mode="HTML")
+
+@router.callback_query(F.data=="admin_home")
+async def admin_home_callback(c):
+    if not is_admin(c.from_user.id):return await c.answer("Admin only.",show_alert=True)
+    await c.message.edit_text("🛠️ <b>ADMIN PANEL</b>\n\nChoose an option below.",reply_markup=admin_home(),parse_mode="HTML"); await c.answer()

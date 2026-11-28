@@ -1,0 +1,39 @@
+HAPPY KEY BOT V5 - IMPLEMENTED REQUESTS
+
+Customer UI:
+- Removed Categories from main customer menu.
+- Added Shop Now, My Orders/Profile, Upgrade to Reseller, How To Use/Support, Refer And Earn.
+- Consistent row structure and professional icons.
+- Shop shows service names only, then plans.
+- Plans support normal and reseller prices.
+- Payment screen supports UPI, coupon, and reseller wallet.
+- Added Download All Files URL button.
+- Dynamic profile and completed order count.
+- Support Center and configurable tutorial video.
+- Improved invoice/receipt.
+
+Reseller:
+- ₹800 manual upgrade with admin approval.
+- Reseller registration ON/OFF without removing existing resellers.
+- Separate reseller plan prices.
+- Wallet, manual top-up approval, wallet purchases and transaction records.
+- Automatic downgrade after 30 days without a completed service purchase.
+
+Admin:
+- /admin now has an inline dashboard.
+- Plan management: /addplan, /plans, /editplan, /deleteplan.
+- Reseller control: /setreseller on|off.
+- Reseller payment review: /resellerpayments.
+- Tutorial URL: /settutorial URL.
+- UPI QR: /setqr then send the QR image.
+- Existing product/user/order/payment/coupon management retained.
+
+Website API:
+- Integration scaffold remains ready, but real service synchronization/remote purchase is intentionally waiting for the website API documentation.
+
+Happy Key Bot v12 additions:
+- Force-join channel gate with Join + Verify Membership.
+- Admin commands for configuring force channel and log channel.
+- Requested private log channel link preconfigured.
+- Operational logging for new users, verification, service orders, completed purchases, and wallet funds added.
+- Admin Channels / Logs panel.

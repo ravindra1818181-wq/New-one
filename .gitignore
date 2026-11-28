@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+secrets/
+database/*.gz
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log
